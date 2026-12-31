@@ -17,6 +17,8 @@ export class Engine {
       fov: 60,          // градусы
       near: 0.1,
       far: 500,
+      clamp: null,        // [[minX,minY,minZ],[maxX,maxY,maxZ]] — ограничение позиции камеры (комнаты)
+      keyboardMove: true, // WASD двигает цель камеры (отключается в виде от третьего лица)
     };
 
     this.objects = [];      // { mesh, material, position, rotation, scale, visible, update }
@@ -75,13 +77,17 @@ export class Engine {
   }
 
   cameraPosition() {
-    const { target, yaw, pitch, distance } = this.camera;
+    const { target, yaw, pitch, distance, clamp: box } = this.camera;
     const cp = Math.cos(pitch);
-    return [
+    const pos = [
       target[0] + distance * cp * Math.sin(yaw),
       target[1] + distance * Math.sin(pitch),
       target[2] + distance * cp * Math.cos(yaw),
     ];
+    if (box) {
+      for (let i = 0; i < 3; i++) pos[i] = clamp(pos[i], box[0][i], box[1][i]);
+    }
+    return pos;
   }
 
   resize() {
@@ -163,7 +169,7 @@ export class Engine {
     window.addEventListener('keydown', (e) => {
       if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       this._keys.add(e.code);
-      if (['Digit1', 'Digit2', 'Digit3', 'Space'].includes(e.code)) {
+      if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Space'].includes(e.code)) {
         this.onAction?.(e.code);
         if (e.code === 'Space') e.preventDefault();
       }
@@ -178,6 +184,7 @@ export class Engine {
   }
 
   #updateKeyboard(dt) {
+    if (this.camera.keyboardMove === false) return;
     const k = this._keys;
     if (!k.size) return;
     const speed = (k.has('ShiftLeft') || k.has('ShiftRight') ? 18 : 7) * dt;
@@ -213,7 +220,8 @@ export class Engine {
     for (const obj of this.objects) {
       obj.update?.(obj, this.time, dt);
       if (obj.visible === false) continue;
-      const model = matCompose(obj.position, obj.rotation, obj.scale);
+      // getMatrix позволяет собирать иерархические модели (персонажи) без compose
+      const model = obj.getMatrix ? obj.getMatrix(obj) : matCompose(obj.position, obj.rotation, obj.scale);
       triangles += this.renderer.drawMesh(obj.mesh, model, obj.material, viewProjection, camPos, this.lights, {
         wireframe: this.options.wireframe,
         useTextures: this.options.useTextures,

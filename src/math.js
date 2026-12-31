@@ -157,6 +157,19 @@ export function matNormalMatrix(m) {
   ];
 }
 
+/** Кратчайшая разница углов to-from в диапазоне [-π, π] — для плавных поворотов. */
+export function shortestAngleDelta(from, to) {
+  let d = (to - from) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+/** Интерполяция углов кратчайшим путём (t от 0 до 1). */
+export function angleLerp(from, to, t) {
+  return from + shortestAngleDelta(from, to) * t;
+}
+
 export function transformPoint(m, v) {
   const x = v[0], y = v[1], z = v[2];
   const w = m[3] * x + m[7] * y + m[11] * z + m[15];

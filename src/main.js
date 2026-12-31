@@ -4,6 +4,7 @@ import {
   createCube, createPlane, createSphere, createCylinder, createCone,
   createTorus, createPyramid, circlePoints, gridLineSegments,
 } from './meshes.js';
+import { matMultiply, matTranslation, matRotationX, matRotationY, matRotationZ, matScaling, clamp, angleLerp } from './math.js';
 
 const canvas = document.getElementById('glcanvas');
 let engine;
@@ -15,6 +16,19 @@ try {
   throw err;
 }
 const renderer = engine.renderer;
+
+// Ввод для сцены «Комната»: виртуальный джойстик + клавиши (десктоп)
+const playerInput = { x: 0, y: 0 };
+const pressedKeys = new Set();
+window.addEventListener('keydown', (e) => pressedKeys.add(e.code));
+window.addEventListener('keyup', (e) => pressedKeys.delete(e.code));
+window.addEventListener('blur', () => pressedKeys.clear());
+const joystickEl = document.getElementById('joystick');
+const joystickKnobEl = document.getElementById('joystick-knob');
+const lookHintEl = document.getElementById('look-hint');
+let currentScene = '';
+let hintTimer = null;
+let autoRotatePref = true;
 
 // --- Текстуры генерируются кодом, внешних картинок не требуется ---
 const groundTexture = renderer.checkerTexture(8, '#26304a', '#39496e');
@@ -39,6 +53,67 @@ function buildingTexture() {
   return renderer.createTextureFromCanvas(c);
 }
 const buildingsTexture = buildingTexture();
+
+// Деревянный пол: доски вдоль глубины (canvas-столбцы ложатся вдоль V), стыки со сдвигом
+function floorTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 512;
+  const ctx = c.getContext('2d');
+  const shades = ['#c9b394', '#bda888', '#d3bd9e', '#c2ab8a', '#d8c5a6', '#cdbb9c'];
+  const rand = seededRandom(99);
+  const cols = 5;
+  const pw = 512 / cols;
+  for (let i = 0; i < cols; i++) {
+    ctx.fillStyle = shades[i % shades.length];
+    ctx.fillRect(i * pw, 0, pw + 1, 512);
+    // волокна древесины
+    ctx.strokeStyle = 'rgba(95, 72, 45, 0.16)';
+    ctx.lineWidth = 1;
+    for (let g = 0; g < 7; g++) {
+      const gx = i * pw + 6 + rand() * (pw - 12);
+      ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx + (rand() - 0.5) * 8, 512); ctx.stroke();
+    }
+    // стыки досок со сдвигом
+    ctx.strokeStyle = 'rgba(80, 62, 40, 0.55)';
+    ctx.lineWidth = 2;
+    let y = rand() * 120;
+    while (y < 512) { ctx.beginPath(); ctx.moveTo(i * pw, y); ctx.lineTo((i + 1) * pw, y); ctx.stroke(); y += 140 + rand() * 140; }
+    // тёмный шов между досками
+    ctx.fillStyle = 'rgba(75, 58, 38, 0.7)';
+    ctx.fillRect(i * pw - 1, 0, 2, 512);
+  }
+  return renderer.createTextureFromCanvas(c);
+}
+const roomFloorTexture = floorTexture();
+
+// Стена-линейка как на скриншотах: горизонтальные риски каждые 10 см и числа у правого края
+function heightChartTexture() {
+  const c = document.createElement('canvas');
+  c.width = 1024; c.height = 512;
+  const ctx = c.getContext('2d');
+  const W = 1024, H = 512;
+  const yOf = (cm) => H - (cm / 360) * H;
+  ctx.fillStyle = '#f3efe4';
+  ctx.fillRect(0, 0, W, H);
+  for (let cm = 0; cm <= 360; cm += 10) {
+    const major = cm % 50 === 0;
+    ctx.strokeStyle = `rgba(52, 54, 60, ${major ? 0.85 : 0.42})`;
+    ctx.lineWidth = major ? 2 : 1;
+    ctx.beginPath(); ctx.moveTo(0, yOf(cm)); ctx.lineTo(W, yOf(cm)); ctx.stroke();
+  }
+  // колонка чисел справа
+  ctx.fillStyle = '#f3efe4';
+  ctx.fillRect(W * 0.865, yOf(252), W * 0.135, yOf(0) - yOf(252));
+  ctx.strokeStyle = 'rgba(52, 54, 60, 0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(W * 0.865, yOf(252)); ctx.lineTo(W * 0.865, yOf(0)); ctx.stroke();
+  ctx.fillStyle = '#23252b';
+  ctx.font = '700 25px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  for (let cm = 20; cm <= 230; cm += 10) ctx.fillText(String(cm), W * 0.932, yOf(cm) + 8);
+  return renderer.createTextureFromCanvas(c);
+}
+const heightChartTextureInstance = heightChartTexture();
 
 // --- Кэш GPU-мешей: геометрия создаётся один раз и переиспользуется объектами ---
 const meshCache = new Map();
@@ -302,11 +377,272 @@ function sceneSolar() {
   }
 }
 
-const scenes = { city: sceneCity, primitives: scenePrimitives, solar: sceneSolar };
+// ---------------- Персонажи: составные низкополигональные модели ----------------
+// Части тела — отдельные объекты движка; их матрицы каждый кадр собираются
+// цепочкой родитель→поворот→сустав→масштаб (см. chainMatrix). Корпус (torso)
+// добавляется первым: его update двигает состояние персонажа до расчёта матриц остальных частей.
+function chainMatrix(h, steps) {
+  let m = matMultiply(
+    matTranslation(h.pos[0], h.pos[1], h.pos[2]),
+    matMultiply(matRotationY(h.yaw), matScaling(h.scale, h.scale, h.scale)),
+  );
+  for (const s of steps) {
+    if (s.t) m = matMultiply(m, matTranslation(s.t[0], s.t[1], s.t[2]));
+    else if (s.rx !== undefined) m = matMultiply(m, matRotationX(s.rx));
+    else if (s.ry !== undefined) m = matMultiply(m, matRotationY(s.ry));
+    else if (s.rz !== undefined) m = matMultiply(m, matRotationZ(s.rz));
+    else if (s.s) m = matMultiply(m, matScaling(s.s[0], s.s[1], s.s[2]));
+  }
+  return m;
+}
+
+function createHumanoid(opts) {
+  const h = {
+    pos: [...opts.position],
+    yaw: opts.yaw || 0,
+    scale: opts.scale || 1,
+    walkPhase: 0,
+    speedNow: 0,
+    time: 0,
+    seed: opts.seed || 0,
+    headYaw: 0,
+    armMode: opts.armMode || 'walk', // walk | crossed | hip
+    bareArms: !!opts.bareArms,
+    skirt: !!opts.skirt,
+    hairStyle: opts.hairStyle || 'short', // short | bun | bob | long
+    onStep: null,
+  };
+  const c = opts.colors;
+  const skinM = mat(c.skin, { specular: 0.25, shininess: 24 });
+  const topM = mat(c.top, { texture: c.topTexture || null, useTexture: !!c.topTexture, specular: 0.15 });
+  const bottomM = mat(c.bottom, { specular: 0.12 });
+  const hairM = mat(c.hair, { specular: 0.3, shininess: 40 });
+  const shoeM = mat(c.shoes, { specular: 0.5, shininess: 60 });
+  const darkM = mat([0.08, 0.07, 0.07], { specular: 0.1 });
+  const legM = h.skirt ? skinM : bottomM;
+  const armM = h.bareArms ? skinM : topM;
+
+  const dynamics = () => {
+    const amp = clamp(h.speedNow / 2.4, 0, 1);
+    return {
+      amp,
+      swing: Math.sin(h.walkPhase),
+      bob: Math.abs(Math.sin(h.walkPhase)) * 0.04 * amp + Math.sin(h.time * 1.5 + h.seed) * 0.008,
+    };
+  };
+  const add = (mesh, material, stepsFn) =>
+    engine.addObject({ mesh, material, getMatrix: () => chainMatrix(h, stepsFn()) });
+
+  // Корпус — первым (в его update состояние персонажа обновляется на шаг вперёд)
+  engine.addObject({
+    mesh: cylinderMesh(),
+    material: topM,
+    update: (o, t, dt) => {
+      h.time = t;
+      h.headYaw = Math.sin(t * 0.45 + h.seed) * 0.14;
+      h.onStep?.(dt, t);
+    },
+    getMatrix: () => {
+      const d = dynamics();
+      return chainMatrix(h, [
+        { t: [0, 1.27 + d.bob, 0] }, { rx: 0.06 * d.amp }, { s: [0.205, 0.56, 0.135] },
+      ]);
+    },
+  });
+
+  // Тень-пятно на полу (в движке нет shadow-map, имитируем контактную тень)
+  engine.addObject({
+    mesh: cylinderMesh(),
+    material: mat([0.14, 0.13, 0.12], { specular: 0 }),
+    getMatrix: () => matMultiply(
+      matTranslation(h.pos[0], 0.012, h.pos[2]),
+      matMultiply(matRotationY(-0.6), matScaling(0.55 * h.scale, 0.018, 0.34 * h.scale)),
+    ),
+  });
+
+  // Таз и юбка (если есть)
+  add(cubeMesh(), bottomM, () => { const d = dynamics(); return [{ t: [0, 0.97 + d.bob, 0] }, { s: [0.34, 0.24, 0.23] }]; });
+  if (h.skirt) {
+    add(getMesh('skirt', () => createCylinder(0.19, 0.27, 0.5, 24)), bottomM,
+      () => { const d = dynamics(); return [{ t: [0, 0.8 + d.bob, 0] }, { s: [1, 1, 1] }]; });
+  }
+
+  // Ноги, обувь, руки, кисти
+  for (const side of [-1, 1]) {
+    const legPitch = (d) => -side * d.swing * 0.55 * d.amp;
+    add(cylinderMesh(), legM, () => {
+      const d = dynamics();
+      return [{ t: [side * 0.095, 0.92 + d.bob, 0] }, { rx: legPitch(d) }, { t: [0, -0.42, 0] }, { s: [0.072, 0.84, 0.078] }];
+    });
+    add(cubeMesh(), shoeM, () => {
+      const d = dynamics();
+      return [{ t: [side * 0.095, 0.92 + d.bob, 0] }, { rx: legPitch(d) }, { t: [0, -0.885, 0.05] }, { s: [0.095, 0.07, 0.25] }];
+    });
+
+    const armRot = () => {
+      const d = dynamics();
+      let pitch, roll;
+      if (h.armMode === 'crossed') { pitch = -0.62; roll = -side * 0.95; }
+      else if (h.armMode === 'hip' && side > 0) { pitch = -0.35; roll = 0.85; }
+      else {
+        pitch = side * d.swing * 0.45 * d.amp + Math.sin(h.time * 1.1 + h.seed + (side > 0 ? 0 : 1.3)) * 0.04;
+        roll = -side * 0.1;
+      }
+      return [{ t: [side * 0.245, 1.47 + d.bob, 0] }, { rz: roll }, { rx: pitch }];
+    };
+    add(cylinderMesh(), armM, () => [...armRot(), { t: [0, -0.31, 0] }, { s: [0.058, 0.62, 0.058] }]);
+    add(sphereMesh(), skinM, () => [...armRot(), { t: [0, -0.65, 0] }, { s: [0.05, 0.055, 0.05] }]);
+  }
+
+  // Шея и голова с волосами и глазами (поворот головы — вокруг её центра)
+  add(cylinderMesh(), skinM, () => { const d = dynamics(); return [{ t: [0, 1.53 + d.bob, 0] }, { s: [0.05, 0.1, 0.05] }]; });
+  const headSteps = (local) => {
+    const d = dynamics();
+    return [{ t: [0, 1.63 + d.bob, 0] }, { ry: h.headYaw }, { t: local }];
+  };
+  add(sphereMesh(), skinM, () => [...headSteps([0, 0, 0]), { s: [0.115, 0.14, 0.125] }]);
+  for (const side of [-1, 1]) {
+    add(cubeMesh(), darkM, () => [...headSteps([side * 0.045, 0.01, 0.112]), { s: [0.02, 0.03, 0.012] }]);
+  }
+  if (h.hairStyle === 'bob') {
+    add(sphereMesh(), hairM, () => [...headSteps([0, -0.01, -0.022]), { s: [0.132, 0.135, 0.137] }]);
+    add(cubeMesh(), hairM, () => [...headSteps([0, -0.16, -0.105]), { s: [0.2, 0.3, 0.06] }]);
+  } else if (h.hairStyle === 'long') {
+    add(sphereMesh(), hairM, () => [...headSteps([0, 0.01, -0.025]), { s: [0.128, 0.132, 0.134] }]);
+    add(cubeMesh(), hairM, () => [...headSteps([0, -0.17, -0.11]), { s: [0.2, 0.38, 0.07] }]);
+  } else {
+    add(sphereMesh(), hairM, () => [...headSteps([0, 0.035, -0.02]), { s: [0.124, 0.117, 0.13] }]);
+    if (h.hairStyle === 'bun') {
+      add(sphereMesh(), hairM, () => [...headSteps([0, 0.13, -0.115]), { s: [0.058, 0.058, 0.058] }]);
+    }
+  }
+  return h;
+}
+
+// ---------------- Сцена 4: комната, персонаж от третьего лица ----------------
+function sceneRoom() {
+  resetScene();
+  engine.background = [0.8, 0.77, 0.71];
+  engine.fog = { near: 18, far: 42 };
+  engine.lights = {
+    dirDir: [-0.45, -1, -0.3],
+    dirColor: [1.0, 0.97, 0.9],
+    points: [{ pos: [0, 3.1, 0.5], color: [0.45, 0.43, 0.4] }],
+  };
+  engine.camera.clamp = [[-5.9, 0.25, -4.95], [5.9, 3.3, 4.95]];
+  engine.camera.keyboardMove = false;
+  engine.setCamera({ target: [0, 1.35, 1.3], yaw: 0, pitch: 0.34, distance: 4.4, fov: 60 });
+
+  const W = 12.4, D = 10.4, H = 3.6;
+  engine.addObject({
+    mesh: getMesh('room-floor', () => createPlane(W, D, 3)),
+    material: mat([1, 1, 1], { texture: roomFloorTexture, useTexture: true, shininess: 55, specular: 0.3 }),
+    position: [0, 0, 0],
+  });
+  // Стена-линейка сзади (ростомер), остальные стены и потолок — однотонные
+  engine.addObject({
+    mesh: getMesh('room-wall-chart', () => createPlane(W, H, 1)),
+    material: mat([1, 1, 1], { texture: heightChartTextureInstance, useTexture: true, specular: 0.05 }),
+    position: [0, H / 2, -D / 2 + 0.01], rotation: [Math.PI / 2, 0, 0],
+  });
+  const wallMat = (c) => mat(c, { specular: 0.05 });
+  engine.addObject({ mesh: cubeMesh(), material: wallMat([0.88, 0.85, 0.8]), position: [-W / 2 - 0.07, H / 2, 0], scale: [0.15, H, D] });
+  engine.addObject({ mesh: cubeMesh(), material: wallMat([0.83, 0.8, 0.75]), position: [W / 2 + 0.07, H / 2, 0], scale: [0.15, H, D] });
+  engine.addObject({ mesh: cubeMesh(), material: wallMat([0.86, 0.83, 0.78]), position: [0, H / 2, D / 2 + 0.07], scale: [W, H, 0.15] });
+  engine.addObject({
+    mesh: getMesh('room-ceiling', () => createPlane(W, D, 1)),
+    material: wallMat([0.92, 0.9, 0.86]), position: [0, H, 0], rotation: [Math.PI, 0, 0],
+  });
+  // Плинтусы
+  const baseM = wallMat([0.95, 0.94, 0.92]);
+  engine.addObject({ mesh: cubeMesh(), material: baseM, position: [0, 0.07, -D / 2 + 0.04], scale: [W, 0.14, 0.04] });
+  engine.addObject({ mesh: cubeMesh(), material: baseM, position: [-W / 2 + 0.04, 0.07, 0], scale: [0.04, 0.14, D] });
+  engine.addObject({ mesh: cubeMesh(), material: baseM, position: [W / 2 - 0.04, 0.07, 0], scale: [0.04, 0.14, D] });
+
+  const npcs = [];
+  const player = createHumanoid({
+    position: [0, 0, 1.3], yaw: Math.PI, seed: 0, hairStyle: 'short',
+    colors: {
+      skin: [0.9, 0.68, 0.55], hair: [0.23, 0.14, 0.08],
+      top: [0.13, 0.22, 0.45], bottom: [0.16, 0.23, 0.38], shoes: [0.12, 0.1, 0.09],
+    },
+  });
+
+  // Ходьба игрока: джойстик/клавиши задают направление относительно камеры,
+  // персонаж плавно разворачивается, камера следует сзади и смотрит на героя
+  player.onStep = (dt) => {
+    let ix = playerInput.x, iy = playerInput.y;
+    if (pressedKeys.has('KeyW') || pressedKeys.has('ArrowUp')) iy -= 1;
+    if (pressedKeys.has('KeyS') || pressedKeys.has('ArrowDown')) iy += 1;
+    if (pressedKeys.has('KeyA') || pressedKeys.has('ArrowLeft')) ix -= 1;
+    if (pressedKeys.has('KeyD') || pressedKeys.has('ArrowRight')) ix += 1;
+    const len = Math.hypot(ix, iy);
+    if (len > 1) { ix /= len; iy /= len; }
+    const mag = Math.min(1, Math.hypot(ix, iy));
+
+    const camYaw = engine.camera.yaw;
+    const fwd = [-Math.sin(camYaw), -Math.cos(camYaw)]; // на земле, от камеры
+    const right = [Math.cos(camYaw), -Math.sin(camYaw)];
+    const dir = [fwd[0] * -iy + right[0] * ix, fwd[1] * -iy + right[1] * ix];
+
+    if (mag > 0.08) {
+      const desiredYaw = Math.atan2(dir[0], dir[1]);
+      player.yaw = angleLerp(player.yaw, desiredYaw, Math.min(1, dt * 10));
+      engine.camera.yaw = angleLerp(engine.camera.yaw, player.yaw + Math.PI, Math.min(1, dt * 2.2));
+    }
+    const targetSpeed = 2.6 * mag;
+    player.speedNow += (targetSpeed - player.speedNow) * Math.min(1, dt * 8);
+    if (player.speedNow > 0.02) {
+      player.pos[0] = clamp(player.pos[0] + Math.sin(player.yaw) * player.speedNow * dt, -5.65, 5.65);
+      player.pos[2] = clamp(player.pos[2] + Math.cos(player.yaw) * player.speedNow * dt, -4.65, 4.65);
+      player.walkPhase += player.speedNow * dt * 3.4;
+    }
+    // Не даём пройти сквозь NPC
+    for (const npc of npcs) {
+      const dx = player.pos[0] - npc.pos[0], dz = player.pos[2] - npc.pos[2];
+      const d = Math.hypot(dx, dz), min = 0.62;
+      if (d < min && d > 1e-4) {
+        player.pos[0] = npc.pos[0] + (dx / d) * min;
+        player.pos[2] = npc.pos[2] + (dz / d) * min;
+      }
+    }
+    // Камера следует за героем
+    const k = 1 - Math.exp(-12 * dt);
+    engine.camera.target = engine.camera.target.map((v, i) =>
+      v + ([player.pos[0], 1.35 * player.scale, player.pos[2]][i] - v) * k);
+  };
+
+  // NPC у стены с ростомером — позы и внешность как на референсе, модели процедурные
+  const stripeShirt = renderer.stripedTexture('#93303f', '#221016');
+  npcs.push(createHumanoid({
+    position: [-3.4, 0, -3.7], yaw: 0.15, seed: 1.7, armMode: 'crossed', skirt: true, hairStyle: 'bun',
+    colors: {
+      skin: [0.93, 0.72, 0.58], hair: [0.32, 0.16, 0.08],
+      top: [1, 1, 1], topTexture: stripeShirt, bottom: [0.16, 0.2, 0.17], shoes: [0.05, 0.05, 0.05],
+    },
+  }));
+  npcs.push(createHumanoid({
+    position: [0.85, 0, -3.75], yaw: -0.1, seed: 4.2, scale: 0.93, hairStyle: 'bob',
+    colors: {
+      skin: [0.88, 0.66, 0.53], hair: [0.06, 0.05, 0.06],
+      top: [0.78, 0.1, 0.12], bottom: [0.2, 0.38, 0.62], shoes: [0.9, 0.9, 0.9],
+    },
+  }));
+  npcs.push(createHumanoid({
+    position: [2.55, 0, -3.65], yaw: -0.25, seed: 7.9, scale: 1.07, armMode: 'hip', bareArms: true, hairStyle: 'long',
+    colors: {
+      skin: [0.92, 0.7, 0.56], hair: [0.82, 0.82, 0.85],
+      top: [0.93, 0.92, 0.88], bottom: [0.25, 0.42, 0.68], shoes: [0.1, 0.25, 0.8],
+    },
+  }));
+}
+
+const scenes = { city: sceneCity, primitives: scenePrimitives, solar: sceneSolar, room: sceneRoom };
 const titles = {
   city: 'Ночной город',
   primitives: 'Все примитивы',
   solar: 'Солнечная система',
+  room: 'Комната — от третьего лица',
 };
 
 function loadScene(name) {
@@ -324,7 +660,8 @@ document.querySelectorAll('[data-scene]').forEach((btn) => {
 }
 
 // --- UI ---
-loadScene('city');
+// Стартуем сразу в комнате от третьего лица (как мобильный игровой экран)
+loadScene('room');
 
 const panel = document.getElementById('panel');
 document.getElementById('toggle-panel').addEventListener('click', (e) => {
@@ -335,7 +672,10 @@ document.getElementById('toggle-panel').addEventListener('click', (e) => {
 document.querySelectorAll('[data-scene]').forEach((btn) => {
   btn.addEventListener('click', () => loadScene(btn.dataset.scene));
 });
-document.getElementById('opt-rotate').addEventListener('change', (e) => { engine.options.autoRotate = e.target.checked; });
+document.getElementById('opt-rotate').addEventListener('change', (e) => {
+  autoRotatePref = e.target.checked;
+  engine.options.autoRotate = autoRotatePref;
+});
 document.getElementById('opt-wireframe').addEventListener('change', (e) => { engine.options.wireframe = e.target.checked; });
 document.getElementById('opt-textures').addEventListener('change', (e) => { engine.options.useTextures = e.target.checked; });
 document.getElementById('opt-lines').addEventListener('change', (e) => { engine.options.showLines = e.target.checked; });
@@ -343,10 +683,52 @@ document.getElementById('opt-pause').addEventListener('change', (e) => { engine.
 document.getElementById('speed').addEventListener('input', (e) => { engine.speed = parseFloat(e.target.value); });
 document.getElementById('fov').addEventListener('input', (e) => { engine.camera.fov = parseFloat(e.target.value); });
 
+// Виртуальный джойстик: тянем ручку в круге слева внизу, герой идёт в ту сторону
+{
+  let joyPointerId = null;
+  let joyCenter = [0, 0];
+  const JOY_MAX = 44;
+  const setJoystick = (e) => {
+    let dx = e.clientX - joyCenter[0];
+    let dy = e.clientY - joyCenter[1];
+    const len = Math.hypot(dx, dy);
+    if (len > JOY_MAX) { dx = (dx / len) * JOY_MAX; dy = (dy / len) * JOY_MAX; }
+    joystickKnobEl.style.transform = `translate(${dx}px, ${dy}px)`;
+    const dead = len < 6 ? 0 : 1;
+    playerInput.x = (dx / JOY_MAX) * dead;
+    playerInput.y = (dy / JOY_MAX) * dead;
+  };
+  joystickEl.addEventListener('pointerdown', (e) => {
+    joyPointerId = e.pointerId;
+    joystickEl.setPointerCapture(e.pointerId);
+    const r = joystickEl.getBoundingClientRect();
+    joyCenter = [r.left + r.width / 2, r.top + r.height / 2];
+    setJoystick(e);
+    e.preventDefault();
+  });
+  joystickEl.addEventListener('pointermove', (e) => {
+    if (e.pointerId === joyPointerId) setJoystick(e);
+  });
+  const resetJoystick = (e) => {
+    if (e.pointerId !== joyPointerId) return;
+    joyPointerId = null;
+    playerInput.x = 0; playerInput.y = 0;
+    joystickKnobEl.style.transform = '';
+  };
+  joystickEl.addEventListener('pointerup', resetJoystick);
+  joystickEl.addEventListener('pointercancel', resetJoystick);
+}
+
+// Подсказка «проведи по экрану справа» гаснет при первом вращении камеры
+canvas.addEventListener('pointerdown', () => {
+  if (currentScene === 'room') lookHintEl.classList.add('faded');
+});
+
 engine.onAction = (code) => {
   if (code === 'Digit1') loadScene('city');
   if (code === 'Digit2') loadScene('primitives');
   if (code === 'Digit3') loadScene('solar');
+  if (code === 'Digit4') loadScene('room');
   if (code === 'Space') {
     engine.paused = !engine.paused;
     document.getElementById('opt-pause').checked = engine.paused;
