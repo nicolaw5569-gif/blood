@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BLOOD — свой 3D-движок на WebGL</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <canvas id="glcanvas" aria-label="3D сцена. Вращайте мышью, приближайте колесом."></canvas>
+
+  <button id="toggle-panel" type="button" aria-expanded="true" aria-controls="panel">☰ Панель</button>
+  <aside class="panel" id="panel" aria-label="Панель управления движком">
+    <h1>BLOOD<span>3D</span></h1>
+    <p class="subtitle">Свой движок на WebGL — без внешних библиотек</p>
+
+    <div class="scene-buttons" role="group" aria-label="Выбор сцены">
+      <button type="button" data-scene="city" class="active">1 · Город</button>
+      <button type="button" data-scene="primitives">2 · Примитивы</button>
+      <button type="button" data-scene="solar">3 · Солнечная система</button>
+    </div>
+
+    <label><input type="checkbox" id="opt-rotate" checked /> Автовращение камеры</label>
+    <label><input type="checkbox" id="opt-wireframe" /> Каркас (wireframe)</label>
+    <label><input type="checkbox" id="opt-textures" checked /> Текстуры</label>
+    <label><input type="checkbox" id="opt-lines" checked /> Линии: сетка и орбиты</label>
+    <label><input type="checkbox" id="opt-pause" /> Пауза (пробел)</label>
+
+    <label class="slider">Скорость времени
+      <input type="range" id="speed" min="0.1" max="2.5" step="0.1" value="1" />
+    </label>
+    <label class="slider">Поле зрения (FOV)
+      <input type="range" id="fov" min="40" max="90" step="1" value="60" />
+    </label>
+  </aside>
+
+  <div class="scene-caption">Сцена: <strong id="scene-title">Ночной город</strong></div>
+  <div class="stats" id="stats">— FPS</div>
+
+  <footer class="hints">
+    <span>🖱 Вращение — ЛКМ · Панорама — ПКМ или Shift+ЛКМ · Зум — колесо или щипок двумя пальцами</span>
+    <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> движение · <kbd>Q</kbd>/<kbd>E</kbd> вниз/вверх · <kbd>1</kbd>–<kbd>3</kbd> сцены · <kbd>Пробел</kbd> пауза</span>
+  </footer>
+
+  <div class="error" id="error" hidden>
+    <h2>WebGL недоступен</h2>
+    <p id="error-text">Ваш браузер не поддерживает WebGL, и движок не может запуститься.</p>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -6,3 +6,9 @@ dist/
 !.env.example
 *.log
 __pycache__/
+
+android/tools/
+android/build/
+android/app-src/build/
+*.keystore
+*.jks

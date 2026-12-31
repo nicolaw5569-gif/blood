@@ -9,7 +9,8 @@
 <body>
   <canvas id="glcanvas" aria-label="3D сцена. Вращайте мышью, приближайте колесом."></canvas>
 
-  <aside class="panel" aria-label="Панель управления движком">
+  <button id="toggle-panel" type="button" aria-expanded="true" aria-controls="panel">☰ Панель</button>
+  <aside class="panel" id="panel" aria-label="Панель управления движком">
     <h1>BLOOD<span>3D</span></h1>
     <p class="subtitle">Свой движок на WebGL — без внешних библиотек</p>
 
@@ -37,7 +38,7 @@
   <div class="stats" id="stats">— FPS</div>
 
   <footer class="hints">
-    <span>🖱 Вращение — ЛКМ · Панорама — ПКМ или Shift+ЛКМ · Зум — колесо</span>
+    <span>🖱 Вращение — ЛКМ · Панорама — ПКМ или Shift+ЛКМ · Зум — колесо или щипок двумя пальцами</span>
     <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> движение · <kbd>Q</kbd>/<kbd>E</kbd> вниз/вверх · <kbd>1</kbd>–<kbd>3</kbd> сцены · <kbd>Пробел</kbd> пауза</span>
   </footer>
 

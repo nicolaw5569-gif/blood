@@ -93,13 +93,34 @@ export class Engine {
 
   #bindInput() {
     const canvas = this.canvas;
+    // Несколько указателей сразу: один палец — вращение, два — pinch-зум (телефоны)
+    const pointers = new Map();
+    let pinchDist = 0;
     canvas.addEventListener('pointerdown', (e) => {
       canvas.setPointerCapture(e.pointerId);
-      this._dragging = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
-      this._lastPointer = [e.clientX, e.clientY];
+      pointers.set(e.pointerId, [e.clientX, e.clientY]);
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        pinchDist = Math.hypot(a[0] - b[0], a[1] - b[1]);
+        this._dragging = 'pinch';
+      } else if (pointers.size === 1) {
+        this._dragging = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+        this._lastPointer = [e.clientX, e.clientY];
+      }
     });
     canvas.addEventListener('pointermove', (e) => {
-      if (!this._dragging) return;
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, [e.clientX, e.clientY]);
+      if (this._dragging === 'pinch' && pointers.size >= 2) {
+        const [a, b] = [...pointers.values()];
+        const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+        if (pinchDist > 0 && d > 0) {
+          this.camera.distance = clamp(this.camera.distance * (pinchDist / d), 2, 80);
+        }
+        pinchDist = d;
+        return;
+      }
+      if (!this._dragging || pointers.size !== 1) return;
       const dx = e.clientX - this._lastPointer[0];
       const dy = e.clientY - this._lastPointer[1];
       this._lastPointer = [e.clientX, e.clientY];
@@ -119,9 +140,19 @@ export class Engine {
         this.camera.target = this.camera.target.map((v, i) => v + move[i]);
       }
     });
-    const endDrag = () => { this._dragging = null; };
-    canvas.addEventListener('pointerup', endDrag);
-    canvas.addEventListener('pointercancel', endDrag);
+    const endPointer = (e) => {
+      pointers.delete(e.pointerId);
+      if (pointers.size < 2) pinchDist = 0;
+      if (pointers.size === 0) {
+        this._dragging = null;
+      } else if (pointers.size === 1) {
+        // После pinch оставшийся палец продолжает вращение без рывка
+        this._dragging = 'orbit';
+        this._lastPointer = [...pointers.values()][0];
+      }
+    };
+    canvas.addEventListener('pointerup', endPointer);
+    canvas.addEventListener('pointercancel', endPointer);
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
     canvas.addEventListener('wheel', (e) => {

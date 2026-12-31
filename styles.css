@@ -29,7 +29,7 @@ html, body {
 
 .panel {
   position: fixed;
-  top: 16px;
+  top: 64px;
   left: 16px;
   width: 248px;
   padding: 16px 18px;
@@ -43,6 +43,24 @@ html, body {
   gap: 9px;
   z-index: 10;
 }
+
+#toggle-panel {
+  position: fixed;
+  top: 16px;
+  left: 16px;
+  z-index: 20;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+}
+#toggle-panel:hover { background: rgba(255, 255, 255, 0.12); }
+.panel[hidden] { display: none; }
 
 .panel h1 {
   margin: 0;

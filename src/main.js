@@ -311,7 +311,13 @@ const titles = {
 
 function loadScene(name) {
   scenes[name]();
-  document.querySelectorAll('[data-scene]').forEach((btn) => {
+  const panel = document.getElementById('panel');
+document.getElementById('toggle-panel').addEventListener('click', (e) => {
+  panel.hidden = !panel.hidden;
+  e.currentTarget.setAttribute('aria-expanded', String(!panel.hidden));
+});
+
+document.querySelectorAll('[data-scene]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.scene === name);
   });
   document.getElementById('scene-title').textContent = titles[name];
@@ -319,6 +325,12 @@ function loadScene(name) {
 
 // --- UI ---
 loadScene('city');
+
+const panel = document.getElementById('panel');
+document.getElementById('toggle-panel').addEventListener('click', (e) => {
+  panel.hidden = !panel.hidden;
+  e.currentTarget.setAttribute('aria-expanded', String(!panel.hidden));
+});
 
 document.querySelectorAll('[data-scene]').forEach((btn) => {
   btn.addEventListener('click', () => loadScene(btn.dataset.scene));
