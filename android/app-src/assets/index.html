@@ -18,6 +18,7 @@
       <button type="button" data-scene="city" class="active">1 · Город</button>
       <button type="button" data-scene="primitives">2 · Примитивы</button>
       <button type="button" data-scene="solar">3 · Солнечная система</button>
+      <button type="button" data-scene="room">4 · Комната (от третьего лица)</button>
     </div>
 
     <label><input type="checkbox" id="opt-rotate" checked /> Автовращение камеры</label>
@@ -34,12 +35,17 @@
     </label>
   </aside>
 
+  <div id="look-hint" class="look-hint" hidden>Проведи по экрану справа, чтобы осмотреться</div>
+  <div id="joystick" class="joystick" hidden aria-label="Виртуальный джойстик для ходьбы">
+    <div id="joystick-knob" class="joystick-knob"></div>
+  </div>
+
   <div class="scene-caption">Сцена: <strong id="scene-title">Ночной город</strong></div>
   <div class="stats" id="stats">— FPS</div>
 
   <footer class="hints">
     <span>🖱 Вращение — ЛКМ · Панорама — ПКМ или Shift+ЛКМ · Зум — колесо или щипок двумя пальцами</span>
-    <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> движение · <kbd>Q</kbd>/<kbd>E</kbd> вниз/вверх · <kbd>1</kbd>–<kbd>3</kbd> сцены · <kbd>Пробел</kbd> пауза</span>
+    <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> движение · <kbd>Q</kbd>/<kbd>E</kbd> вниз/вверх · <kbd>1</kbd>–<kbd>4</kbd> сцены · <kbd>Пробел</kbd> пауза</span>
   </footer>
 
   <div class="error" id="error" hidden>

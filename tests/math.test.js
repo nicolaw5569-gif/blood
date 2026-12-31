@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   vecAdd, vecSub, vecCross, vecDot, vecLength, vecNormalize,
   matIdentity, matMultiply, matPerspective, matLookAt, matCompose, transformPoint,
-  deg2rad,
+  deg2rad, shortestAngleDelta, angleLerp,
 } from '../src/math.js';
 
 const approx = (a, b, eps = 1e-5) => Math.abs(a - b) < eps;
@@ -48,6 +48,14 @@ test('матрицы: умножение согласованно с transformPo
 test('камера: lookAt ставит мир перед камерой', () => {
   const view = matLookAt([0, 0, 5], [0, 0, 0], [0, 1, 0]);
   assertVecNear(transformPoint(view, [0, 0, 0]), [0, 0, -5]);
+});
+
+test('углы: кратчайшая разница и интерполяция через границу ±π', () => {
+  assert.ok(Math.abs(shortestAngleDelta(0.1, Math.PI * 2 - 0.1) - (-0.2)) < 1e-9);
+  assert.ok(Math.abs(shortestAngleDelta(Math.PI - 0.1, -Math.PI + 0.1) - 0.2) < 1e-9);
+  assert.ok(Math.abs(angleLerp(0, Math.PI / 2, 0.5) - Math.PI / 4) < 1e-9);
+  // Поворот через 180° не идёт длинным путём в обратную сторону
+  assert.ok(Math.abs(shortestAngleDelta(0, Math.PI) - Math.PI) < 1e-9);
 });
 
 test('перспектива: центр экрана не смещается, ближняя плоскость корректна', () => {
