@@ -1,0 +1,57 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  vecAdd, vecSub, vecCross, vecDot, vecLength, vecNormalize,
+  matIdentity, matMultiply, matPerspective, matLookAt, matCompose, transformPoint,
+  deg2rad,
+} from '../src/math.js';
+
+const approx = (a, b, eps = 1e-5) => Math.abs(a - b) < eps;
+function assertVecNear(actual, expected, eps = 1e-5) {
+  assert.equal(actual.length, expected.length);
+  actual.forEach((v, i) => assert.ok(approx(v, expected[i], eps), `${v} ≈ ${expected[i]}`));
+}
+
+test('векторы: add/sub/dot/cross', () => {
+  assert.deepEqual(vecAdd([1, 2, 3], [4, 5, 6]), [5, 7, 9]);
+  assert.deepEqual(vecSub([4, 5, 6], [1, 2, 3]), [3, 3, 3]);
+  assert.equal(vecDot([1, 2, 3], [4, 5, 6]), 32);
+  assert.deepEqual(vecCross([1, 0, 0], [0, 1, 0]), [0, 0, 1]);
+  assert.deepEqual(vecCross([0, 1, 0], [1, 0, 0]), [0, 0, -1]);
+});
+
+test('векторы: длина и нормализация', () => {
+  assert.equal(vecLength([3, 4, 0]), 5);
+  assertVecNear(vecNormalize([0, 3, 0]), [0, 1, 0]);
+  assert.deepEqual(vecNormalize([0, 0, 0]), [0, 0, 0]); // нулевой вектор не падает в NaN
+});
+
+test('матрицы: identity не меняет точку', () => {
+  assertVecNear(transformPoint(matIdentity(), [1, 2, 3]), [1, 2, 3]);
+});
+
+test('матрицы: compose = перенос + поворот + масштаб', () => {
+  // Поворот на 90° вокруг Y: точка +X уходит в -Z; затем масштаб и перенос
+  const m = matCompose([10, 0, 0], [0, Math.PI / 2, 0], [2, 2, 2]);
+  assertVecNear(transformPoint(m, [1, 0, 0]), [10, 0, -2]);
+  const moved = matCompose([1, 2, 3]);
+  assertVecNear(transformPoint(moved, [0, 0, 0]), [1, 2, 3]);
+});
+
+test('матрицы: умножение согласованно с transformPoint', () => {
+  const a = matCompose([1, 0, 0], [0.3, 0.5, 0], [1, 1, 1]);
+  const b = matCompose([0, 2, 0], [0, 0, 0.2], [2, 1, 1]);
+  const p = [0.5, -1, 2];
+  assertVecNear(transformPoint(matMultiply(a, b), p), transformPoint(a, transformPoint(b, p)));
+});
+
+test('камера: lookAt ставит мир перед камерой', () => {
+  const view = matLookAt([0, 0, 5], [0, 0, 0], [0, 1, 0]);
+  assertVecNear(transformPoint(view, [0, 0, 0]), [0, 0, -5]);
+});
+
+test('перспектива: центр экрана не смещается, ближняя плоскость корректна', () => {
+  const proj = matPerspective(deg2rad(60), 16 / 9, 0.1, 100);
+  assertVecNear(transformPoint(proj, [0, 0, -0.1]), [0, 0, -1]);
+  assertVecNear(transformPoint(proj, [0, 0, -100]), [0, 0, 1]);
+});
