@@ -1,0 +1,10 @@
+{
+  "name": "blood",
+  "version": "0.1.0",
+  "description": "BLOOD — собственный 3D-движок на чистом WebGL без внешних библиотек",
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8000 --bind 0.0.0.0",
+    "test": "node --test tests/math.test.js tests/meshes.test.js"
+  }
+}

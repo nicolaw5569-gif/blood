@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
+__pycache__/
+
+android/tools/
+android/build/
+android/app-src/build/
+*.keystore
+*.jks
