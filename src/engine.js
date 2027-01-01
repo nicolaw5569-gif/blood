@@ -1,6 +1,6 @@
 // Ядро движка: камера, ввод, игровой цикл и список объектов сцены.
 import {
-  deg2rad, clamp, matCompose, matIdentity, matLookAt, matMultiply, matPerspective, vecSub,
+  deg2rad, clamp, matCompose, matIdentity, matLookAt, matMultiply, matPerspective, vecSub, extractFrustumPlanes, sphereVisible,
 } from './math.js';
 import { Renderer } from './renderer.js';
 
@@ -37,6 +37,17 @@ export class Engine {
     this.time = 0;
     this.onStats = null;   // колбэк (fps, triangles, objects)
     this.onAction = null;  // колбэк(action) для клавиш 1/2/3 и пробела
+
+    // Адаптивное разрешение: на слабых телефонах (Tecno Spark Go 2 и подобных)
+    // рендер в полный DPR душит Mali-G57 MP1 — масштаб подбирается по FPS автоматически
+    this.isCoarsePointer = typeof window !== 'undefined' && window.matchMedia
+      && window.matchMedia('(pointer: coarse)').matches;
+    this.qualityMode = 'auto'; // auto | low | high
+    this.renderScale = this.isCoarsePointer ? 0.75 : 1;
+    this._qMin = 0.45;
+    this._qMax = this.isCoarsePointer ? 0.85 : 1;
+    this._qFrames = 0;
+    this._qTime = 0;
 
     this._keys = new Set();
     this._dragging = null; // 'orbit' | 'pan'
@@ -91,10 +102,46 @@ export class Engine {
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dprCap = this.isCoarsePointer ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, dprCap) * this.renderScale;
     const w = this.canvas.clientWidth || window.innerWidth;
     const h = this.canvas.clientHeight || window.innerHeight;
     this.renderer.setSize(w * dpr, h * dpr);
+  }
+
+  setRenderScale(scale) {
+    const clamped = Math.min(this._qMax, Math.max(this._qMin, scale));
+    if (Math.abs(clamped - this.renderScale) < 0.01) return;
+    this.renderScale = clamped;
+    this.resize();
+  }
+
+  /** 'low' — для слабых телефонов (потолок 65%), 'auto' — как выше, 'high' — всегда 100%. */
+  setQualityMode(mode) {
+    this.qualityMode = mode;
+    if (mode === 'low') {
+      this._qMin = 0.4; this._qMax = 0.65;
+      this.setRenderScale(0.6);
+    } else if (mode === 'high') {
+      this._qMin = 1; this._qMax = 1;
+      this.setRenderScale(1);
+    } else {
+      this._qMin = 0.45;
+      this._qMax = this.isCoarsePointer ? 0.85 : 1;
+      if (this.renderScale > this._qMax) this.setRenderScale(this._qMax);
+    }
+  }
+
+  _adjustQuality(rawDt) {
+    if (this.qualityMode === 'high') return;
+    this._qFrames++;
+    this._qTime += rawDt;
+    if (this._qTime < 1.5) return;
+    const fps = this._qFrames / this._qTime;
+    this._qFrames = 0;
+    this._qTime = 0;
+    if (fps < 48) this.setRenderScale(this.renderScale * 0.85);
+    else if (fps > 68) this.setRenderScale(this.renderScale * 1.08);
   }
 
   #bindInput() {
@@ -216,12 +263,24 @@ export class Engine {
     const camPos = this.cameraPosition();
 
     this.renderer.clear(this.background);
+    this.renderer.beginFrame(camPos, this.lights, {
+      color: this.background, near: this.fog.near, far: this.fog.far,
+    });
+    const frustum = extractFrustumPlanes(viewProjection);
     let triangles = 0;
     for (const obj of this.objects) {
       if (obj.update) obj.update(obj, this.time, dt);
       if (obj.visible === false) continue;
       // getMatrix позволяет собирать иерархические модели (персонажи) без compose
       const model = obj.getMatrix ? obj.getMatrix(obj) : matCompose(obj.position, obj.rotation, obj.scale);
+      // Отсечение по фрустуму: центр сферы — трансляция модели, радиус — с учётом масштаба
+      const boundR = obj.mesh.boundRadius || 1;
+      const maxScale = Math.max(
+        Math.hypot(model[0], model[1], model[2]),
+        Math.hypot(model[4], model[5], model[6]),
+        Math.hypot(model[8], model[9], model[10]),
+      );
+      if (!sphereVisible(frustum, [model[12], model[13], model[14]], boundR * maxScale)) continue;
       triangles += this.renderer.drawMesh(obj.mesh, model, obj.material, viewProjection, camPos, this.lights, {
         wireframe: this.options.wireframe,
         useTextures: this.options.useTextures,
@@ -245,6 +304,7 @@ export class Engine {
       const rawDt = Math.min((now - last) / 1000, 0.05);
       last = now;
       if (!this.paused) {
+        this._adjustQuality(rawDt);
         this.time += rawDt * this.speed;
         const triangles = this.frame(rawDt * this.speed);
         this._fps = this._fps * 0.9 + (1 / Math.max(rawDt, 1e-4)) * 0.1;

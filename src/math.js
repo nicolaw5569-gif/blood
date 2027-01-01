@@ -127,6 +127,77 @@ export function matCompose(position = [0, 0, 0], rotation = [0, 0, 0], scale = [
   return matMultiply(t, matMultiply(r, s));
 }
 
+// ---------- Версии без аллокаций (Into) — для горячего цикла на слабых телефонах ----------
+export function matMultiplyInto(out, a, b) {
+  for (let col = 0; col < 4; col++) {
+    for (let row = 0; row < 4; row++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + row] * b[col * 4 + k];
+      out[col * 4 + row] = sum;
+    }
+  }
+  return out;
+}
+
+export function matTranslationInto(out, x, y, z) {
+  out.fill(0);
+  out[0] = 1; out[5] = 1; out[10] = 1; out[15] = 1;
+  out[12] = x; out[13] = y; out[14] = z;
+  return out;
+}
+
+export function matRotationXInto(out, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  out.fill(0);
+  out[0] = 1; out[5] = c; out[6] = s; out[9] = -s; out[10] = c; out[15] = 1;
+  return out;
+}
+
+export function matRotationYInto(out, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  out.fill(0);
+  out[0] = c; out[2] = -s; out[5] = 1; out[8] = s; out[10] = c; out[15] = 1;
+  return out;
+}
+
+export function matRotationZInto(out, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  out.fill(0);
+  out[0] = c; out[1] = s; out[4] = -s; out[5] = c; out[10] = 1; out[15] = 1;
+  return out;
+}
+
+export function matScalingInto(out, sx, sy, sz) {
+  out.fill(0);
+  out[0] = sx; out[5] = sy; out[10] = sz; out[15] = 1;
+  return out;
+}
+
+// ---------- Отсечение по фрустуму (не рисовать то, что не видно) ----------
+/** Плоскости фрустума из матрицы view*proj (column-major). Точка внутри: a·x+b·y+c·z+d >= 0. */
+export function extractFrustumPlanes(m) {
+  const row = (i) => [m[i], m[4 + i], m[8 + i], m[12 + i]];
+  const r3 = row(3);
+  const planes = [];
+  for (let i = 0; i < 3; i++) {
+    const r = row(i);
+    for (const sign of [1, -1]) {
+      const p = [r3[0] + sign * r[0], r3[1] + sign * r[1], r3[2] + sign * r[2], r3[3] + sign * r[3]];
+      const len = Math.hypot(p[0], p[1], p[2]) || 1;
+      planes.push([p[0] / len, p[1] / len, p[2] / len, p[3] / len]);
+    }
+  }
+  return planes;
+}
+
+/** Видна ли сфера (center, radius) хотя бы частично? */
+export function sphereVisible(planes, center, radius) {
+  for (const [a, b, c, d] of planes) {
+    if (a * center[0] + b * center[1] + c * center[2] + d < -radius) return false;
+  }
+  return true;
+}
+
 /** Трёхмерная (верхняя левая 3×3) часть матрицы как массив из 9 элементов, column-major. */
 export function mat3FromMat4(m) {
   return [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];

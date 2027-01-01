@@ -129,8 +129,13 @@ export const defaultMaterial = {
 
 export class Renderer {
   constructor(canvas) {
-    const gl = canvas.getContext('webgl', { antialias: true, alpha: false })
-      || canvas.getContext('experimental-webgl');
+    // Сенсорное устройство (телефон) — без MSAA и с низким энергопотреблением:
+    // на Mali-G57 MP1 сглаживание и full-HD буфер съедают большую часть кадра
+    const coarse = typeof window !== 'undefined' && window.matchMedia
+      && window.matchMedia('(pointer: coarse)').matches;
+    const gl = canvas.getContext('webgl', {
+      antialias: !coarse, alpha: false, powerPreference: coarse ? 'low-power' : 'default',
+    }) || canvas.getContext('experimental-webgl');
     if (!gl) throw new Error('WebGL не поддерживается в этом браузере.');
     this.gl = gl;
     this.canvas = canvas;
@@ -210,7 +215,12 @@ export class Renderer {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(edgeVerts), gl.STATIC_DRAW);
 
-    return { vbo, ibo, wireIbo, indexCount: indices.length, wireIndexCount: edgeVerts.length, triangleCount: indices.length / 3 };
+    let boundRadius = 0;
+    for (let i = 0; i < positions.length; i += 3) {
+      const len = Math.hypot(positions[i], positions[i + 1], positions[i + 2]);
+      if (len > boundRadius) boundRadius = len;
+    }
+    return { vbo, ibo, wireIbo, indexCount: indices.length, wireIndexCount: edgeVerts.length, triangleCount: indices.length / 3, boundRadius };
   }
 
   /** Линии из массива точек [[x,y,z], ...]; mode: 'loop' | 'lines' | 'strip'. */
@@ -262,6 +272,24 @@ export class Renderer {
     return this.createTextureFromCanvas(canvas);
   }
 
+  /** Общие uniform-ы кадра (камера, свет, туман) — ставятся один раз, а не на каждый объект. */
+  beginFrame(cameraPos, lights, fog = {}) {
+    const gl = this.gl;
+    const uni = this.litLoc.uniform;
+    gl.useProgram(this.litProgram);
+    gl.uniform3fv(uni.uCameraPos, cameraPos);
+    gl.uniform3fv(uni.uDirLightDir, lights.dirDir);
+    gl.uniform3fv(uni.uDirLightColor, lights.dirColor);
+    const pointPos = [[0, -100, 0], [0, -100, 0]];
+    const pointColor = [[0, 0, 0], [0, 0, 0]];
+    (lights.points || []).slice(0, 2).forEach((p, i) => { pointPos[i] = p.pos; pointColor[i] = p.color; });
+    gl.uniform3fv(uni['uPointLightPos[0]'], pointPos.flat());
+    gl.uniform3fv(uni['uPointLightColor[0]'], pointColor.flat());
+    gl.uniform3fv(uni.uFogColor, fog.color || [0.05, 0.07, 0.13]);
+    gl.uniform1f(uni.uFogNear, fog.near !== undefined ? fog.near : 25);
+    gl.uniform1f(uni.uFogFar, fog.far !== undefined ? fog.far : 90);
+  }
+
   /**
    * Рисует меш освещённым материалом.
    * lights: { dirDir, dirColor, points: [{pos, color}, ...] } (не больше 2 точечных —
@@ -269,7 +297,14 @@ export class Renderer {
    */
   drawMesh(handle, model, material, viewProj, cameraPos, lights, options = {}) {
     const gl = this.gl;
-    const m = { ...defaultMaterial, ...material };
+    const m = {
+      color: material.color || [1, 1, 1],
+      emissive: material.emissive || [0, 0, 0],
+      texture: material.texture || null,
+      useTexture: !!material.useTexture,
+      shininess: material.shininess !== undefined ? material.shininess : 32,
+      specular: material.specular !== undefined ? material.specular : 0.35,
+    };
     const attic = this.litLoc.attrib, uni = this.litLoc.uniform;
 
     gl.useProgram(this.litProgram);
@@ -289,17 +324,8 @@ export class Renderer {
     gl.uniformMatrix3fv(uni.uNormalMatrix, false, matNormalMatrix(model));
     gl.uniform3fv(uni.uColor, m.color);
     gl.uniform3fv(uni.uEmissive, m.emissive);
-    gl.uniform3fv(uni.uCameraPos, cameraPos);
     gl.uniform1f(uni.uShininess, m.shininess);
     gl.uniform1f(uni.uSpecular, m.specular);
-
-    gl.uniform3fv(uni.uDirLightDir, lights.dirDir);
-    gl.uniform3fv(uni.uDirLightColor, lights.dirColor);
-    const pointPos = [[0, -100, 0], [0, -100, 0]];
-    const pointColor = [[0, 0, 0], [0, 0, 0]];
-    (lights.points || []).slice(0, 2).forEach((p, i) => { pointPos[i] = p.pos; pointColor[i] = p.color; });
-    gl.uniform3fv(uni['uPointLightPos[0]'], pointPos.flat());
-    gl.uniform3fv(uni['uPointLightColor[0]'], pointColor.flat());
 
     gl.uniform1i(uni.uTexture, 0);
     const useTexture = options.useTextures !== false && m.useTexture && m.texture;
@@ -309,9 +335,6 @@ export class Renderer {
       gl.bindTexture(gl.TEXTURE_2D, m.texture);
     }
 
-    gl.uniform3fv(uni.uFogColor, options.fogColor || [0.05, 0.07, 0.13]);
-    gl.uniform1f(uni.uFogNear, options.fogNear !== undefined ? options.fogNear : 25);
-    gl.uniform1f(uni.uFogFar, options.fogFar !== undefined ? options.fogFar : 90);
 
     gl.drawElements(gl.TRIANGLES, handle.indexCount, gl.UNSIGNED_SHORT, 0);
 

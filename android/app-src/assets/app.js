@@ -131,6 +131,77 @@ function matCompose(position = [0, 0, 0], rotation = [0, 0, 0], scale = [1, 1, 1
   return matMultiply(t, matMultiply(r, s));
 }
 
+// ---------- Версии без аллокаций (Into) — для горячего цикла на слабых телефонах ----------
+function matMultiplyInto(out, a, b) {
+  for (let col = 0; col < 4; col++) {
+    for (let row = 0; row < 4; row++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + row] * b[col * 4 + k];
+      out[col * 4 + row] = sum;
+    }
+  }
+  return out;
+}
+
+function matTranslationInto(out, x, y, z) {
+  out.fill(0);
+  out[0] = 1; out[5] = 1; out[10] = 1; out[15] = 1;
+  out[12] = x; out[13] = y; out[14] = z;
+  return out;
+}
+
+function matRotationXInto(out, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  out.fill(0);
+  out[0] = 1; out[5] = c; out[6] = s; out[9] = -s; out[10] = c; out[15] = 1;
+  return out;
+}
+
+function matRotationYInto(out, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  out.fill(0);
+  out[0] = c; out[2] = -s; out[5] = 1; out[8] = s; out[10] = c; out[15] = 1;
+  return out;
+}
+
+function matRotationZInto(out, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  out.fill(0);
+  out[0] = c; out[1] = s; out[4] = -s; out[5] = c; out[10] = 1; out[15] = 1;
+  return out;
+}
+
+function matScalingInto(out, sx, sy, sz) {
+  out.fill(0);
+  out[0] = sx; out[5] = sy; out[10] = sz; out[15] = 1;
+  return out;
+}
+
+// ---------- Отсечение по фрустуму (не рисовать то, что не видно) ----------
+/** Плоскости фрустума из матрицы view*proj (column-major). Точка внутри: a·x+b·y+c·z+d >= 0. */
+function extractFrustumPlanes(m) {
+  const row = (i) => [m[i], m[4 + i], m[8 + i], m[12 + i]];
+  const r3 = row(3);
+  const planes = [];
+  for (let i = 0; i < 3; i++) {
+    const r = row(i);
+    for (const sign of [1, -1]) {
+      const p = [r3[0] + sign * r[0], r3[1] + sign * r[1], r3[2] + sign * r[2], r3[3] + sign * r[3]];
+      const len = Math.hypot(p[0], p[1], p[2]) || 1;
+      planes.push([p[0] / len, p[1] / len, p[2] / len, p[3] / len]);
+    }
+  }
+  return planes;
+}
+
+/** Видна ли сфера (center, radius) хотя бы частично? */
+function sphereVisible(planes, center, radius) {
+  for (const [a, b, c, d] of planes) {
+    if (a * center[0] + b * center[1] + c * center[2] + d < -radius) return false;
+  }
+  return true;
+}
+
 /** Трёхмерная (верхняя левая 3×3) часть матрицы как массив из 9 элементов, column-major. */
 function mat3FromMat4(m) {
   return [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
@@ -526,8 +597,13 @@ const defaultMaterial = {
 
 class Renderer {
   constructor(canvas) {
-    const gl = canvas.getContext('webgl', { antialias: true, alpha: false })
-      || canvas.getContext('experimental-webgl');
+    // Сенсорное устройство (телефон) — без MSAA и с низким энергопотреблением:
+    // на Mali-G57 MP1 сглаживание и full-HD буфер съедают большую часть кадра
+    const coarse = typeof window !== 'undefined' && window.matchMedia
+      && window.matchMedia('(pointer: coarse)').matches;
+    const gl = canvas.getContext('webgl', {
+      antialias: !coarse, alpha: false, powerPreference: coarse ? 'low-power' : 'default',
+    }) || canvas.getContext('experimental-webgl');
     if (!gl) throw new Error('WebGL не поддерживается в этом браузере.');
     this.gl = gl;
     this.canvas = canvas;
@@ -607,7 +683,12 @@ class Renderer {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(edgeVerts), gl.STATIC_DRAW);
 
-    return { vbo, ibo, wireIbo, indexCount: indices.length, wireIndexCount: edgeVerts.length, triangleCount: indices.length / 3 };
+    let boundRadius = 0;
+    for (let i = 0; i < positions.length; i += 3) {
+      const len = Math.hypot(positions[i], positions[i + 1], positions[i + 2]);
+      if (len > boundRadius) boundRadius = len;
+    }
+    return { vbo, ibo, wireIbo, indexCount: indices.length, wireIndexCount: edgeVerts.length, triangleCount: indices.length / 3, boundRadius };
   }
 
   /** Линии из массива точек [[x,y,z], ...]; mode: 'loop' | 'lines' | 'strip'. */
@@ -659,6 +740,24 @@ class Renderer {
     return this.createTextureFromCanvas(canvas);
   }
 
+  /** Общие uniform-ы кадра (камера, свет, туман) — ставятся один раз, а не на каждый объект. */
+  beginFrame(cameraPos, lights, fog = {}) {
+    const gl = this.gl;
+    const uni = this.litLoc.uniform;
+    gl.useProgram(this.litProgram);
+    gl.uniform3fv(uni.uCameraPos, cameraPos);
+    gl.uniform3fv(uni.uDirLightDir, lights.dirDir);
+    gl.uniform3fv(uni.uDirLightColor, lights.dirColor);
+    const pointPos = [[0, -100, 0], [0, -100, 0]];
+    const pointColor = [[0, 0, 0], [0, 0, 0]];
+    (lights.points || []).slice(0, 2).forEach((p, i) => { pointPos[i] = p.pos; pointColor[i] = p.color; });
+    gl.uniform3fv(uni['uPointLightPos[0]'], pointPos.flat());
+    gl.uniform3fv(uni['uPointLightColor[0]'], pointColor.flat());
+    gl.uniform3fv(uni.uFogColor, fog.color || [0.05, 0.07, 0.13]);
+    gl.uniform1f(uni.uFogNear, fog.near !== undefined ? fog.near : 25);
+    gl.uniform1f(uni.uFogFar, fog.far !== undefined ? fog.far : 90);
+  }
+
   /**
    * Рисует меш освещённым материалом.
    * lights: { dirDir, dirColor, points: [{pos, color}, ...] } (не больше 2 точечных —
@@ -666,7 +765,14 @@ class Renderer {
    */
   drawMesh(handle, model, material, viewProj, cameraPos, lights, options = {}) {
     const gl = this.gl;
-    const m = { ...defaultMaterial, ...material };
+    const m = {
+      color: material.color || [1, 1, 1],
+      emissive: material.emissive || [0, 0, 0],
+      texture: material.texture || null,
+      useTexture: !!material.useTexture,
+      shininess: material.shininess !== undefined ? material.shininess : 32,
+      specular: material.specular !== undefined ? material.specular : 0.35,
+    };
     const attic = this.litLoc.attrib, uni = this.litLoc.uniform;
 
     gl.useProgram(this.litProgram);
@@ -686,17 +792,8 @@ class Renderer {
     gl.uniformMatrix3fv(uni.uNormalMatrix, false, matNormalMatrix(model));
     gl.uniform3fv(uni.uColor, m.color);
     gl.uniform3fv(uni.uEmissive, m.emissive);
-    gl.uniform3fv(uni.uCameraPos, cameraPos);
     gl.uniform1f(uni.uShininess, m.shininess);
     gl.uniform1f(uni.uSpecular, m.specular);
-
-    gl.uniform3fv(uni.uDirLightDir, lights.dirDir);
-    gl.uniform3fv(uni.uDirLightColor, lights.dirColor);
-    const pointPos = [[0, -100, 0], [0, -100, 0]];
-    const pointColor = [[0, 0, 0], [0, 0, 0]];
-    (lights.points || []).slice(0, 2).forEach((p, i) => { pointPos[i] = p.pos; pointColor[i] = p.color; });
-    gl.uniform3fv(uni['uPointLightPos[0]'], pointPos.flat());
-    gl.uniform3fv(uni['uPointLightColor[0]'], pointColor.flat());
 
     gl.uniform1i(uni.uTexture, 0);
     const useTexture = options.useTextures !== false && m.useTexture && m.texture;
@@ -706,9 +803,6 @@ class Renderer {
       gl.bindTexture(gl.TEXTURE_2D, m.texture);
     }
 
-    gl.uniform3fv(uni.uFogColor, options.fogColor || [0.05, 0.07, 0.13]);
-    gl.uniform1f(uni.uFogNear, options.fogNear !== undefined ? options.fogNear : 25);
-    gl.uniform1f(uni.uFogFar, options.fogFar !== undefined ? options.fogFar : 90);
 
     gl.drawElements(gl.TRIANGLES, handle.indexCount, gl.UNSIGNED_SHORT, 0);
 
@@ -795,6 +889,17 @@ class Engine {
     this.onStats = null;   // колбэк (fps, triangles, objects)
     this.onAction = null;  // колбэк(action) для клавиш 1/2/3 и пробела
 
+    // Адаптивное разрешение: на слабых телефонах (Tecno Spark Go 2 и подобных)
+    // рендер в полный DPR душит Mali-G57 MP1 — масштаб подбирается по FPS автоматически
+    this.isCoarsePointer = typeof window !== 'undefined' && window.matchMedia
+      && window.matchMedia('(pointer: coarse)').matches;
+    this.qualityMode = 'auto'; // auto | low | high
+    this.renderScale = this.isCoarsePointer ? 0.75 : 1;
+    this._qMin = 0.45;
+    this._qMax = this.isCoarsePointer ? 0.85 : 1;
+    this._qFrames = 0;
+    this._qTime = 0;
+
     this._keys = new Set();
     this._dragging = null; // 'orbit' | 'pan'
     this._lastPointer = [0, 0];
@@ -848,10 +953,46 @@ class Engine {
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dprCap = this.isCoarsePointer ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, dprCap) * this.renderScale;
     const w = this.canvas.clientWidth || window.innerWidth;
     const h = this.canvas.clientHeight || window.innerHeight;
     this.renderer.setSize(w * dpr, h * dpr);
+  }
+
+  setRenderScale(scale) {
+    const clamped = Math.min(this._qMax, Math.max(this._qMin, scale));
+    if (Math.abs(clamped - this.renderScale) < 0.01) return;
+    this.renderScale = clamped;
+    this.resize();
+  }
+
+  /** 'low' — для слабых телефонов (потолок 65%), 'auto' — как выше, 'high' — всегда 100%. */
+  setQualityMode(mode) {
+    this.qualityMode = mode;
+    if (mode === 'low') {
+      this._qMin = 0.4; this._qMax = 0.65;
+      this.setRenderScale(0.6);
+    } else if (mode === 'high') {
+      this._qMin = 1; this._qMax = 1;
+      this.setRenderScale(1);
+    } else {
+      this._qMin = 0.45;
+      this._qMax = this.isCoarsePointer ? 0.85 : 1;
+      if (this.renderScale > this._qMax) this.setRenderScale(this._qMax);
+    }
+  }
+
+  _adjustQuality(rawDt) {
+    if (this.qualityMode === 'high') return;
+    this._qFrames++;
+    this._qTime += rawDt;
+    if (this._qTime < 1.5) return;
+    const fps = this._qFrames / this._qTime;
+    this._qFrames = 0;
+    this._qTime = 0;
+    if (fps < 48) this.setRenderScale(this.renderScale * 0.85);
+    else if (fps > 68) this.setRenderScale(this.renderScale * 1.08);
   }
 
   #bindInput() {
@@ -973,12 +1114,24 @@ class Engine {
     const camPos = this.cameraPosition();
 
     this.renderer.clear(this.background);
+    this.renderer.beginFrame(camPos, this.lights, {
+      color: this.background, near: this.fog.near, far: this.fog.far,
+    });
+    const frustum = extractFrustumPlanes(viewProjection);
     let triangles = 0;
     for (const obj of this.objects) {
       if (obj.update) obj.update(obj, this.time, dt);
       if (obj.visible === false) continue;
       // getMatrix позволяет собирать иерархические модели (персонажи) без compose
       const model = obj.getMatrix ? obj.getMatrix(obj) : matCompose(obj.position, obj.rotation, obj.scale);
+      // Отсечение по фрустуму: центр сферы — трансляция модели, радиус — с учётом масштаба
+      const boundR = obj.mesh.boundRadius || 1;
+      const maxScale = Math.max(
+        Math.hypot(model[0], model[1], model[2]),
+        Math.hypot(model[4], model[5], model[6]),
+        Math.hypot(model[8], model[9], model[10]),
+      );
+      if (!sphereVisible(frustum, [model[12], model[13], model[14]], boundR * maxScale)) continue;
       triangles += this.renderer.drawMesh(obj.mesh, model, obj.material, viewProjection, camPos, this.lights, {
         wireframe: this.options.wireframe,
         useTextures: this.options.useTextures,
@@ -1002,6 +1155,7 @@ class Engine {
       const rawDt = Math.min((now - last) / 1000, 0.05);
       last = now;
       if (!this.paused) {
+        this._adjustQuality(rawDt);
         this.time += rawDt * this.speed;
         const triangles = this.frame(rawDt * this.speed);
         this._fps = this._fps * 0.9 + (1 / Math.max(rawDt, 1e-4)) * 0.1;
@@ -1144,6 +1298,9 @@ const cylinderMesh = () => getMesh('cylinder', () => createCylinder(1, 1, 1, 36)
 const coneMesh = () => getMesh('cone', () => createCone(1, 1, 36));
 const torusMesh = () => getMesh('torus', () => createTorus(1, 0.32, 56, 28));
 const pyramidMesh = () => getMesh('pyramid', () => createPyramid(1, 1));
+// Бюджетные варианты для тел персонажей: в 4 раза меньше треугольников, на экране неотличимо
+const sphLowMesh = () => getMesh('sphere-low', () => createSphere(1, 18, 12));
+const cylLowMesh = () => getMesh('cylinder-low', () => createCylinder(1, 1, 1, 16));
 
 const mat = (color, opts = {}) => ({ color, ...opts });
 
@@ -1398,19 +1555,32 @@ function sceneSolar() {
 // Части тела — отдельные объекты движка; их матрицы каждый кадр собираются
 // цепочкой родитель→поворот→сустав→масштаб (см. chainMatrix). Корпус (torso)
 // добавляется первым: его update двигает состояние персонажа до расчёта матриц остальных частей.
+// Scratch-матрицы цепочки: результат потребляется drawMesh синхронно (uniform копирует данные),
+// поэтому переиспользование буферов безопасно и убирает сотни аллокаций за кадр на слабых телефонах.
+const _chainA = new Float32Array(16);
+const _chainB = new Float32Array(16);
+const _chainStep = new Float32Array(16);
+
+function computeHumanoidRoot(h) {
+  matScalingInto(_chainB, h.scale, h.scale, h.scale);
+  matRotationYInto(_chainA, h.yaw);
+  matMultiplyInto(_chainStep, _chainA, _chainB);
+  matTranslationInto(_chainB, h.pos[0], h.pos[1], h.pos[2]);
+  matMultiplyInto(h._root, _chainB, _chainStep);
+}
+
 function chainMatrix(h, steps) {
-  let m = matMultiply(
-    matTranslation(h.pos[0], h.pos[1], h.pos[2]),
-    matMultiply(matRotationY(h.yaw), matScaling(h.scale, h.scale, h.scale)),
-  );
+  _chainA.set(h._root);
   for (const s of steps) {
-    if (s.t) m = matMultiply(m, matTranslation(s.t[0], s.t[1], s.t[2]));
-    else if (s.rx !== undefined) m = matMultiply(m, matRotationX(s.rx));
-    else if (s.ry !== undefined) m = matMultiply(m, matRotationY(s.ry));
-    else if (s.rz !== undefined) m = matMultiply(m, matRotationZ(s.rz));
-    else if (s.s) m = matMultiply(m, matScaling(s.s[0], s.s[1], s.s[2]));
+    if (s.t) matTranslationInto(_chainStep, s.t[0], s.t[1], s.t[2]);
+    else if (s.rx !== undefined) matRotationXInto(_chainStep, s.rx);
+    else if (s.ry !== undefined) matRotationYInto(_chainStep, s.ry);
+    else if (s.rz !== undefined) matRotationZInto(_chainStep, s.rz);
+    else if (s.s) matScalingInto(_chainStep, s.s[0], s.s[1], s.s[2]);
+    matMultiplyInto(_chainB, _chainA, _chainStep);
+    _chainA.set(_chainB);
   }
-  return m;
+  return _chainA;
 }
 
 function createHumanoid(opts) {
@@ -1432,6 +1602,7 @@ function createHumanoid(opts) {
     headTrack: !!opts.headTrack,
     hairStyle: opts.hairStyle || 'short', // short | bun | bob | long | ponytail
     onStep: null,
+    _root: new Float32Array(16),
   };
   const c = opts.colors;
   const skinM = mat(c.skin, { specular: 0.25, shininess: 24 });
@@ -1461,7 +1632,7 @@ function createHumanoid(opts) {
 
   // Корпус — первым (в его update состояние персонажа обновляется на шаг вперёд)
   engine.addObject({
-    mesh: cylinderMesh(),
+    mesh: cylLowMesh(),
     material: topM,
     update: (o, t, dt) => {
       h.time = t;
@@ -1473,6 +1644,7 @@ function createHumanoid(opts) {
         h.headYaw = Math.sin(t * 0.45 + h.seed) * 0.14;
       }
       if (h.onStep) h.onStep(dt, t);
+      computeHumanoidRoot(h);
     },
     getMatrix: () => {
       const d = dynamics();
@@ -1482,14 +1654,14 @@ function createHumanoid(opts) {
     },
   });
   // Грудь/плечевой пояс — объём сверху корпуса
-  add(sphereMesh(), topM, () => {
+  add(sphLowMesh(), topM, () => {
     const d = dynamics();
     return [{ t: [0, 1.44 + d.bob, 0] }, { s: [torsoSX * 0.98, 0.13, 0.125] }];
   });
 
   // Тень-пятно на полу (в движке нет shadow-map, имитируем контактную тень)
   engine.addObject({
-    mesh: cylinderMesh(),
+    mesh: cylLowMesh(),
     material: mat([0.14, 0.13, 0.12], { specular: 0 }),
     getMatrix: () => matMultiply(
       matTranslation(h.pos[0], 0.012, h.pos[2]),
@@ -1520,11 +1692,11 @@ function createHumanoid(opts) {
     // Колено сгибается, когда нога проносится вперёд (пик — в середине переноса)
     const kneeBend = (d) => d.amp * 0.9 * Math.pow(
       Math.max(0, -Math.cos(h.walkPhase + (side > 0 ? Math.PI : 0))), 1.5);
-    add(cylinderMesh(), legM, () => {
+    add(cylLowMesh(), legM, () => {
       const d = dynamics();
       return [...thighSteps(d), { t: [0, -0.22, 0] }, { s: [0.075, 0.44, 0.082] }];
     });
-    add(cylinderMesh(), legM, () => {
+    add(cylLowMesh(), legM, () => {
       const d = dynamics();
       return [...thighSteps(d), { t: [0, -0.44, 0] }, { rx: kneeBend(d) }, { t: [0, -0.21, 0] }, { s: [0.062, 0.42, 0.068] }];
     });
@@ -1557,21 +1729,21 @@ function createHumanoid(opts) {
       const a = armPose(d);
       return [...shoulderSteps(d), { t: [0, -0.3, 0] }, { rz: a.r2 }, { rx: a.p2 }];
     };
-    add(sphereMesh(), armM, () => { const d = dynamics(); return [...shoulderSteps(d), { s: [0.075, 0.075, 0.075] }]; });
-    add(cylinderMesh(), armM, () => { const d = dynamics(); return [...shoulderSteps(d), { t: [0, -0.15, 0] }, { s: [0.06, 0.3, 0.06] }]; });
-    add(cylinderMesh(), foreM, () => { const d = dynamics(); return [...elbowSteps(d), { t: [0, -0.14, 0] }, { s: [0.05, 0.28, 0.05] }]; });
-    add(sphereMesh(), skinM, () => { const d = dynamics(); return [...elbowSteps(d), { t: [0, -0.3, 0] }, { s: [0.048, 0.06, 0.052] }]; });
+    add(sphLowMesh(), armM, () => { const d = dynamics(); return [...shoulderSteps(d), { s: [0.075, 0.075, 0.075] }]; });
+    add(cylLowMesh(), armM, () => { const d = dynamics(); return [...shoulderSteps(d), { t: [0, -0.15, 0] }, { s: [0.06, 0.3, 0.06] }]; });
+    add(cylLowMesh(), foreM, () => { const d = dynamics(); return [...elbowSteps(d), { t: [0, -0.14, 0] }, { s: [0.05, 0.28, 0.05] }]; });
+    add(sphLowMesh(), skinM, () => { const d = dynamics(); return [...elbowSteps(d), { t: [0, -0.3, 0] }, { s: [0.048, 0.06, 0.052] }]; });
   }
 
   // Шея, уши, голова с лицом (глаза, брови, нос, рот) и волосами
-  add(cylinderMesh(), skinM, () => { const d = dynamics(); return [{ t: [0, 1.53 + d.bob, 0] }, { s: [0.05, 0.1, 0.05] }]; });
+  add(cylLowMesh(), skinM, () => { const d = dynamics(); return [{ t: [0, 1.53 + d.bob, 0] }, { s: [0.05, 0.1, 0.05] }]; });
   const headSteps = (local) => {
     const d = dynamics();
     return [{ t: [0, 1.63 + d.bob, 0] }, { ry: h.headYaw }, { t: local }];
   };
-  add(sphereMesh(), skinM, () => [...headSteps([0, 0, 0]), { s: [0.115, 0.14, 0.125] }]);
+  add(sphLowMesh(), skinM, () => [...headSteps([0, 0, 0]), { s: [0.115, 0.14, 0.125] }]);
   for (const side of [-1, 1]) {
-    add(sphereMesh(), skinM, () => [...headSteps([side * 0.115, 0, 0]), { s: [0.025, 0.035, 0.02] }]);
+    add(sphLowMesh(), skinM, () => [...headSteps([side * 0.115, 0, 0]), { s: [0.025, 0.035, 0.02] }]);
     add(cubeMesh(), darkM, () => [...headSteps([side * 0.045, 0.015, 0.112]), { s: [0.02, 0.028, 0.012] }]);
     add(cubeMesh(), hairM, () => [...headSteps([side * 0.045, 0.052, 0.108]), { s: [0.038, 0.009, 0.012] }]);
   }
@@ -1579,19 +1751,19 @@ function createHumanoid(opts) {
   add(cubeMesh(), darkM, () => [...headSteps([0, -0.078, 0.104]), { s: [0.036, 0.009, 0.012] }]);
 
   if (h.hairStyle === 'bob') {
-    add(sphereMesh(), hairM, () => [...headSteps([0, -0.01, -0.022]), { s: [0.132, 0.135, 0.137] }]);
+    add(sphLowMesh(), hairM, () => [...headSteps([0, -0.01, -0.022]), { s: [0.132, 0.135, 0.137] }]);
     add(cubeMesh(), hairM, () => [...headSteps([0, -0.16, -0.105]), { s: [0.2, 0.3, 0.06] }]);
   } else if (h.hairStyle === 'long') {
-    add(sphereMesh(), hairM, () => [...headSteps([0, 0.01, -0.025]), { s: [0.128, 0.132, 0.134] }]);
+    add(sphLowMesh(), hairM, () => [...headSteps([0, 0.01, -0.025]), { s: [0.128, 0.132, 0.134] }]);
     add(cubeMesh(), hairM, () => [...headSteps([0, -0.17, -0.11]), { s: [0.2, 0.38, 0.07] }]);
   } else if (h.hairStyle === 'ponytail') {
-    add(sphereMesh(), hairM, () => [...headSteps([0, 0.035, -0.02]), { s: [0.124, 0.117, 0.13] }]);
-    add(sphereMesh(), hairM, () => [...headSteps([0, 0.1, -0.115]), { s: [0.05, 0.05, 0.05] }]);
-    add(cylinderMesh(), hairM, () => [...headSteps([0, 0.08, -0.13]), { rx: 0.4 }, { t: [0, -0.17, 0] }, { s: [0.036, 0.34, 0.036] }]);
+    add(sphLowMesh(), hairM, () => [...headSteps([0, 0.035, -0.02]), { s: [0.124, 0.117, 0.13] }]);
+    add(sphLowMesh(), hairM, () => [...headSteps([0, 0.1, -0.115]), { s: [0.05, 0.05, 0.05] }]);
+    add(cylLowMesh(), hairM, () => [...headSteps([0, 0.08, -0.13]), { rx: 0.4 }, { t: [0, -0.17, 0] }, { s: [0.036, 0.34, 0.036] }]);
   } else {
-    add(sphereMesh(), hairM, () => [...headSteps([0, 0.035, -0.02]), { s: [0.124, 0.117, 0.13] }]);
+    add(sphLowMesh(), hairM, () => [...headSteps([0, 0.035, -0.02]), { s: [0.124, 0.117, 0.13] }]);
     if (h.hairStyle === 'bun') {
-      add(sphereMesh(), hairM, () => [...headSteps([0, 0.13, -0.115]), { s: [0.058, 0.058, 0.058] }]);
+      add(sphLowMesh(), hairM, () => [...headSteps([0, 0.13, -0.115]), { s: [0.058, 0.058, 0.058] }]);
     }
   }
   return h;
@@ -1775,6 +1947,14 @@ document.getElementById('opt-wireframe').addEventListener('change', (e) => { eng
 document.getElementById('opt-textures').addEventListener('change', (e) => { engine.options.useTextures = e.target.checked; });
 document.getElementById('opt-lines').addEventListener('change', (e) => { engine.options.showLines = e.target.checked; });
 document.getElementById('opt-pause').addEventListener('change', (e) => { engine.paused = e.target.checked; });
+const lowPowerEl = document.getElementById('opt-lowpower');
+if (engine.isCoarsePointer) {
+  lowPowerEl.checked = true;
+  engine.setQualityMode('low');
+}
+lowPowerEl.addEventListener('change', (e) => {
+  engine.setQualityMode(e.target.checked ? 'low' : 'auto');
+});
 document.getElementById('speed').addEventListener('input', (e) => { engine.speed = parseFloat(e.target.value); });
 document.getElementById('fov').addEventListener('input', (e) => { engine.camera.fov = parseFloat(e.target.value); });
 
@@ -1834,7 +2014,7 @@ const statsEl = document.getElementById('stats');
 let frameCounter = 0;
 engine.onStats = (fps, triangles, objects) => {
   if (++frameCounter % 12 !== 0) return;
-  statsEl.textContent = `${fps} FPS · ${(triangles / 1000).toFixed(1)}k треугольников · ${objects} объектов`;
+  statsEl.textContent = `${fps} FPS · ${(triangles / 1000).toFixed(1)}k треугольников · ${objects} объектов · рендер ${Math.round(engine.renderScale * 100)}%`;
 };
 
 engine.start();
