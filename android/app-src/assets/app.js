@@ -1045,6 +1045,7 @@ const lookHintEl = document.getElementById('look-hint');
 let currentScene = '';
 let hintTimer = null;
 let autoRotatePref = true;
+let roomPlayerRef = null; // герой сцены «Комната» — для взгляда NPC
 
 // --- Текстуры генерируются кодом, внешних картинок не требуется ---
 const groundTexture = renderer.checkerTexture(8, '#26304a', '#39496e');
@@ -1413,6 +1414,7 @@ function chainMatrix(h, steps) {
 }
 
 function createHumanoid(opts) {
+  const female = opts.bodyType === 'female';
   const h = {
     pos: [...opts.position],
     yaw: opts.yaw || 0,
@@ -1424,19 +1426,27 @@ function createHumanoid(opts) {
     headYaw: 0,
     armMode: opts.armMode || 'walk', // walk | crossed | hip
     bareArms: !!opts.bareArms,
+    bareForearms: !!opts.bareForearms,
     skirt: !!opts.skirt,
-    hairStyle: opts.hairStyle || 'short', // short | bun | bob | long
+    dress: !!opts.dress,
+    headTrack: !!opts.headTrack,
+    hairStyle: opts.hairStyle || 'short', // short | bun | bob | long | ponytail
     onStep: null,
   };
   const c = opts.colors;
   const skinM = mat(c.skin, { specular: 0.25, shininess: 24 });
   const topM = mat(c.top, { texture: c.topTexture || null, useTexture: !!c.topTexture, specular: 0.15 });
   const bottomM = mat(c.bottom, { specular: 0.12 });
+  const dressM = mat(c.dress || c.bottom, { specular: 0.2 });
   const hairM = mat(c.hair, { specular: 0.3, shininess: 40 });
   const shoeM = mat(c.shoes, { specular: 0.5, shininess: 60 });
   const darkM = mat([0.08, 0.07, 0.07], { specular: 0.1 });
-  const legM = h.skirt ? skinM : bottomM;
+  const legM = (h.skirt || h.dress) ? skinM : bottomM;
   const armM = h.bareArms ? skinM : topM;
+  const foreM = (h.bareArms || h.bareForearms) ? skinM : topM;
+  const shoulderX = female ? 0.225 : 0.25;
+  const hipX = female ? 0.1 : 0.095;
+  const torsoSX = female ? 0.19 : 0.21;
 
   const dynamics = () => {
     const amp = clamp(h.speedNow / 2.4, 0, 1);
@@ -1455,15 +1465,26 @@ function createHumanoid(opts) {
     material: topM,
     update: (o, t, dt) => {
       h.time = t;
-      h.headYaw = Math.sin(t * 0.45 + h.seed) * 0.14;
+      if (h.headTrack && roomPlayerRef) {
+        const dx = roomPlayerRef.pos[0] - h.pos[0];
+        const dz = roomPlayerRef.pos[2] - h.pos[2];
+        h.headYaw = clamp(shortestAngleDelta(h.yaw, Math.atan2(dx, dz)), -0.65, 0.65);
+      } else {
+        h.headYaw = Math.sin(t * 0.45 + h.seed) * 0.14;
+      }
       if (h.onStep) h.onStep(dt, t);
     },
     getMatrix: () => {
       const d = dynamics();
       return chainMatrix(h, [
-        { t: [0, 1.27 + d.bob, 0] }, { rx: 0.06 * d.amp }, { s: [0.205, 0.56, 0.135] },
+        { t: [0, 1.27 + d.bob, 0] }, { rx: 0.06 * d.amp }, { s: [torsoSX, 0.56, female ? 0.125 : 0.135] },
       ]);
     },
+  });
+  // Грудь/плечевой пояс — объём сверху корпуса
+  add(sphereMesh(), topM, () => {
+    const d = dynamics();
+    return [{ t: [0, 1.44 + d.bob, 0] }, { s: [torsoSX * 0.98, 0.13, 0.125] }];
   });
 
   // Тень-пятно на полу (в движке нет shadow-map, имитируем контактную тень)
@@ -1476,41 +1497,73 @@ function createHumanoid(opts) {
     ),
   });
 
-  // Таз и юбка (если есть)
-  add(cubeMesh(), bottomM, () => { const d = dynamics(); return [{ t: [0, 0.97 + d.bob, 0] }, { s: [0.34, 0.24, 0.23] }]; });
-  if (h.skirt) {
+  // Таз, юбка и платье
+  add(cubeMesh(), h.dress ? dressM : bottomM, () => {
+    const d = dynamics();
+    return [{ t: [0, 0.97 + d.bob, 0] }, { s: female ? [0.36, 0.24, 0.24] : [0.34, 0.24, 0.22] }];
+  });
+  if (h.skirt && !h.dress) {
     add(getMesh('skirt', () => createCylinder(0.19, 0.27, 0.5, 24)), bottomM,
       () => { const d = dynamics(); return [{ t: [0, 0.8 + d.bob, 0] }, { s: [1, 1, 1] }]; });
   }
+  if (h.dress) {
+    add(getMesh('dress', () => createCylinder(0.17, 0.3, 0.78, 24)), dressM,
+      () => { const d = dynamics(); return [{ t: [0, 0.7 + d.bob, 0] }, { s: [1, 1, 1] }]; });
+  }
 
-  // Ноги, обувь, руки, кисти
+  // Ноги: бедро + голень с коленом, обувь
   for (const side of [-1, 1]) {
-    const legPitch = (d) => -side * d.swing * 0.55 * d.amp;
+    const thighSteps = (d) => [
+      { t: [side * hipX, 0.92 + d.bob, 0] },
+      { rx: -side * d.swing * 0.55 * d.amp },
+    ];
+    // Колено сгибается, когда нога проносится вперёд (пик — в середине переноса)
+    const kneeBend = (d) => d.amp * 0.9 * Math.pow(
+      Math.max(0, -Math.cos(h.walkPhase + (side > 0 ? Math.PI : 0))), 1.5);
     add(cylinderMesh(), legM, () => {
       const d = dynamics();
-      return [{ t: [side * 0.095, 0.92 + d.bob, 0] }, { rx: legPitch(d) }, { t: [0, -0.42, 0] }, { s: [0.072, 0.84, 0.078] }];
+      return [...thighSteps(d), { t: [0, -0.22, 0] }, { s: [0.075, 0.44, 0.082] }];
+    });
+    add(cylinderMesh(), legM, () => {
+      const d = dynamics();
+      return [...thighSteps(d), { t: [0, -0.44, 0] }, { rx: kneeBend(d) }, { t: [0, -0.21, 0] }, { s: [0.062, 0.42, 0.068] }];
     });
     add(cubeMesh(), shoeM, () => {
       const d = dynamics();
-      return [{ t: [side * 0.095, 0.92 + d.bob, 0] }, { rx: legPitch(d) }, { t: [0, -0.885, 0.05] }, { s: [0.095, 0.07, 0.25] }];
+      return [...thighSteps(d), { t: [0, -0.44, 0] }, { rx: kneeBend(d) }, { t: [0, -0.44, 0.045] }, { s: [0.095, 0.07, 0.25] }];
     });
-
-    const armRot = () => {
-      const d = dynamics();
-      let pitch, roll;
-      if (h.armMode === 'crossed') { pitch = -0.62; roll = -side * 0.95; }
-      else if (h.armMode === 'hip' && side > 0) { pitch = -0.35; roll = 0.85; }
-      else {
-        pitch = side * d.swing * 0.45 * d.amp + Math.sin(h.time * 1.1 + h.seed + (side > 0 ? 0 : 1.3)) * 0.04;
-        roll = -side * 0.1;
-      }
-      return [{ t: [side * 0.245, 1.47 + d.bob, 0] }, { rz: roll }, { rx: pitch }];
-    };
-    add(cylinderMesh(), armM, () => [...armRot(), { t: [0, -0.31, 0] }, { s: [0.058, 0.62, 0.058] }]);
-    add(sphereMesh(), skinM, () => [...armRot(), { t: [0, -0.65, 0] }, { s: [0.05, 0.055, 0.05] }]);
   }
 
-  // Шея и голова с волосами и глазами (поворот головы — вокруг её центра)
+  // Руки: плечо + предплечье с локтем, кисть; позы — ходьба / скрещены / в бок
+  for (const side of [-1, 1]) {
+    const armPose = (d) => {
+      let p1, r1, p2, r2;
+      const idle = Math.sin(h.time * 1.1 + h.seed + (side > 0 ? 0 : 1.3)) * 0.04;
+      if (h.armMode === 'crossed') { p1 = -0.35; r1 = -side * 0.28; p2 = -1.25; r2 = -side * 1.15; }
+      else if (h.armMode === 'hip' && side > 0) { p1 = -0.15; r1 = 0.75; p2 = -0.95; r2 = -0.35; }
+      else {
+        p1 = side * d.swing * 0.45 * d.amp + idle;
+        r1 = -side * 0.1;
+        p2 = -0.28 - 0.25 * d.amp - Math.abs(d.swing) * 0.15 * d.amp; // локоть слегка согнут вперёд
+        r2 = 0;
+      }
+      return { p1, r1, p2, r2 };
+    };
+    const shoulderSteps = (d) => {
+      const a = armPose(d);
+      return [{ t: [side * shoulderX, 1.47 + d.bob, 0] }, { rz: a.r1 }, { rx: a.p1 }];
+    };
+    const elbowSteps = (d) => {
+      const a = armPose(d);
+      return [...shoulderSteps(d), { t: [0, -0.3, 0] }, { rz: a.r2 }, { rx: a.p2 }];
+    };
+    add(sphereMesh(), armM, () => { const d = dynamics(); return [...shoulderSteps(d), { s: [0.075, 0.075, 0.075] }]; });
+    add(cylinderMesh(), armM, () => { const d = dynamics(); return [...shoulderSteps(d), { t: [0, -0.15, 0] }, { s: [0.06, 0.3, 0.06] }]; });
+    add(cylinderMesh(), foreM, () => { const d = dynamics(); return [...elbowSteps(d), { t: [0, -0.14, 0] }, { s: [0.05, 0.28, 0.05] }]; });
+    add(sphereMesh(), skinM, () => { const d = dynamics(); return [...elbowSteps(d), { t: [0, -0.3, 0] }, { s: [0.048, 0.06, 0.052] }]; });
+  }
+
+  // Шея, уши, голова с лицом (глаза, брови, нос, рот) и волосами
   add(cylinderMesh(), skinM, () => { const d = dynamics(); return [{ t: [0, 1.53 + d.bob, 0] }, { s: [0.05, 0.1, 0.05] }]; });
   const headSteps = (local) => {
     const d = dynamics();
@@ -1518,14 +1571,23 @@ function createHumanoid(opts) {
   };
   add(sphereMesh(), skinM, () => [...headSteps([0, 0, 0]), { s: [0.115, 0.14, 0.125] }]);
   for (const side of [-1, 1]) {
-    add(cubeMesh(), darkM, () => [...headSteps([side * 0.045, 0.01, 0.112]), { s: [0.02, 0.03, 0.012] }]);
+    add(sphereMesh(), skinM, () => [...headSteps([side * 0.115, 0, 0]), { s: [0.025, 0.035, 0.02] }]);
+    add(cubeMesh(), darkM, () => [...headSteps([side * 0.045, 0.015, 0.112]), { s: [0.02, 0.028, 0.012] }]);
+    add(cubeMesh(), hairM, () => [...headSteps([side * 0.045, 0.052, 0.108]), { s: [0.038, 0.009, 0.012] }]);
   }
+  add(cubeMesh(), skinM, () => [...headSteps([0, -0.018, 0.122]), { s: [0.018, 0.032, 0.02] }]);
+  add(cubeMesh(), darkM, () => [...headSteps([0, -0.078, 0.104]), { s: [0.036, 0.009, 0.012] }]);
+
   if (h.hairStyle === 'bob') {
     add(sphereMesh(), hairM, () => [...headSteps([0, -0.01, -0.022]), { s: [0.132, 0.135, 0.137] }]);
     add(cubeMesh(), hairM, () => [...headSteps([0, -0.16, -0.105]), { s: [0.2, 0.3, 0.06] }]);
   } else if (h.hairStyle === 'long') {
     add(sphereMesh(), hairM, () => [...headSteps([0, 0.01, -0.025]), { s: [0.128, 0.132, 0.134] }]);
     add(cubeMesh(), hairM, () => [...headSteps([0, -0.17, -0.11]), { s: [0.2, 0.38, 0.07] }]);
+  } else if (h.hairStyle === 'ponytail') {
+    add(sphereMesh(), hairM, () => [...headSteps([0, 0.035, -0.02]), { s: [0.124, 0.117, 0.13] }]);
+    add(sphereMesh(), hairM, () => [...headSteps([0, 0.1, -0.115]), { s: [0.05, 0.05, 0.05] }]);
+    add(cylinderMesh(), hairM, () => [...headSteps([0, 0.08, -0.13]), { rx: 0.4 }, { t: [0, -0.17, 0] }, { s: [0.036, 0.34, 0.036] }]);
   } else {
     add(sphereMesh(), hairM, () => [...headSteps([0, 0.035, -0.02]), { s: [0.124, 0.117, 0.13] }]);
     if (h.hairStyle === 'bun') {
@@ -1577,12 +1639,14 @@ function sceneRoom() {
 
   const npcs = [];
   const player = createHumanoid({
-    position: [0, 0, 1.3], yaw: Math.PI, seed: 0, hairStyle: 'short',
+    position: [0, 0, 1.3], yaw: Math.PI, seed: 0, hairStyle: 'short', bodyType: 'male',
     colors: {
       skin: [0.9, 0.68, 0.55], hair: [0.23, 0.14, 0.08],
       top: [0.13, 0.22, 0.45], bottom: [0.16, 0.23, 0.38], shoes: [0.12, 0.1, 0.09],
     },
   });
+
+  roomPlayerRef = player;
 
   // Ходьба игрока: джойстик/клавиши задают направление относительно камеры,
   // персонаж плавно разворачивается, камера следует сзади и смотрит на героя
@@ -1631,24 +1695,39 @@ function sceneRoom() {
   // NPC у стены с ростомером — позы и внешность как на референсе, модели процедурные
   const stripeShirt = renderer.stripedTexture('#93303f', '#221016');
   npcs.push(createHumanoid({
-    position: [-3.4, 0, -3.7], yaw: 0.15, seed: 1.7, armMode: 'crossed', skirt: true, hairStyle: 'bun',
+    position: [-3.4, 0, -3.7], yaw: 0.15, seed: 1.7, armMode: 'crossed', skirt: true, hairStyle: 'bun', bodyType: 'female', headTrack: true,
     colors: {
       skin: [0.93, 0.72, 0.58], hair: [0.32, 0.16, 0.08],
       top: [1, 1, 1], topTexture: stripeShirt, bottom: [0.16, 0.2, 0.17], shoes: [0.05, 0.05, 0.05],
     },
   }));
   npcs.push(createHumanoid({
-    position: [0.85, 0, -3.75], yaw: -0.1, seed: 4.2, scale: 0.93, hairStyle: 'bob',
+    position: [0.85, 0, -3.75], yaw: -0.1, seed: 4.2, scale: 0.93, hairStyle: 'bob', bodyType: 'female', bareForearms: true, headTrack: true,
     colors: {
       skin: [0.88, 0.66, 0.53], hair: [0.06, 0.05, 0.06],
       top: [0.78, 0.1, 0.12], bottom: [0.2, 0.38, 0.62], shoes: [0.9, 0.9, 0.9],
     },
   }));
   npcs.push(createHumanoid({
-    position: [2.55, 0, -3.65], yaw: -0.25, seed: 7.9, scale: 1.07, armMode: 'hip', bareArms: true, hairStyle: 'long',
+    position: [2.55, 0, -3.65], yaw: -0.25, seed: 7.9, scale: 1.07, armMode: 'hip', bareArms: true, hairStyle: 'long', bodyType: 'female', headTrack: true,
     colors: {
       skin: [0.92, 0.7, 0.56], hair: [0.82, 0.82, 0.85],
       top: [0.93, 0.92, 0.88], bottom: [0.25, 0.42, 0.68], shoes: [0.1, 0.25, 0.8],
+    },
+  }));
+  // Мужчина в куртке у левой стены и женщина в платье с хвостом у правой
+  npcs.push(createHumanoid({
+    position: [-4.7, 0, -1.2], yaw: 1.13, seed: 3.1, armMode: 'crossed', bodyType: 'male', headTrack: true, hairStyle: 'ponytail',
+    colors: {
+      skin: [0.86, 0.64, 0.5], hair: [0.08, 0.07, 0.07],
+      top: [0.16, 0.17, 0.2], bottom: [0.13, 0.2, 0.34], shoes: [0.07, 0.07, 0.08],
+    },
+  }));
+  npcs.push(createHumanoid({
+    position: [4.7, 0, -0.6], yaw: -1.24, seed: 5.6, bodyType: 'female', bareForearms: true, dress: true, headTrack: true, hairStyle: 'ponytail',
+    colors: {
+      skin: [0.91, 0.7, 0.56], hair: [0.3, 0.15, 0.07],
+      top: [0.52, 0.16, 0.34], dress: [0.55, 0.18, 0.36], bottom: [0.55, 0.18, 0.36], shoes: [0.35, 0.1, 0.16],
     },
   }));
 }
