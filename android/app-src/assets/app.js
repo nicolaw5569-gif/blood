@@ -707,8 +707,8 @@ class Renderer {
     }
 
     gl.uniform3fv(uni.uFogColor, options.fogColor || [0.05, 0.07, 0.13]);
-    gl.uniform1f(uni.uFogNear, options.fogNear ?? 25);
-    gl.uniform1f(uni.uFogFar, options.fogFar ?? 90);
+    gl.uniform1f(uni.uFogNear, options.fogNear !== undefined ? options.fogNear : 25);
+    gl.uniform1f(uni.uFogFar, options.fogFar !== undefined ? options.fogFar : 90);
 
     gl.drawElements(gl.TRIANGLES, handle.indexCount, gl.UNSIGNED_SHORT, 0);
 
@@ -927,7 +927,7 @@ class Engine {
       if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       this._keys.add(e.code);
       if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Space'].includes(e.code)) {
-        this.onAction?.(e.code);
+        if (this.onAction) this.onAction(e.code);
         if (e.code === 'Space') e.preventDefault();
       }
     });
@@ -975,7 +975,7 @@ class Engine {
     this.renderer.clear(this.background);
     let triangles = 0;
     for (const obj of this.objects) {
-      obj.update?.(obj, this.time, dt);
+      if (obj.update) obj.update(obj, this.time, dt);
       if (obj.visible === false) continue;
       // getMatrix позволяет собирать иерархические модели (персонажи) без compose
       const model = obj.getMatrix ? obj.getMatrix(obj) : matCompose(obj.position, obj.rotation, obj.scale);
@@ -1005,7 +1005,7 @@ class Engine {
         this.time += rawDt * this.speed;
         const triangles = this.frame(rawDt * this.speed);
         this._fps = this._fps * 0.9 + (1 / Math.max(rawDt, 1e-4)) * 0.1;
-        this.onStats?.(Math.round(this._fps), triangles, this.objects.filter((o) => o.visible !== false).length);
+        if (this.onStats) this.onStats(Math.round(this._fps), triangles, this.objects.filter((o) => o.visible !== false).length);
       }
       this._raf = requestAnimationFrame(loop);
     };
@@ -1456,7 +1456,7 @@ function createHumanoid(opts) {
     update: (o, t, dt) => {
       h.time = t;
       h.headYaw = Math.sin(t * 0.45 + h.seed) * 0.14;
-      h.onStep?.(dt, t);
+      if (h.onStep) h.onStep(dt, t);
     },
     getMatrix: () => {
       const d = dynamics();

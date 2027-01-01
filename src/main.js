@@ -440,7 +440,7 @@ function createHumanoid(opts) {
     update: (o, t, dt) => {
       h.time = t;
       h.headYaw = Math.sin(t * 0.45 + h.seed) * 0.14;
-      h.onStep?.(dt, t);
+      if (h.onStep) h.onStep(dt, t);
     },
     getMatrix: () => {
       const d = dynamics();

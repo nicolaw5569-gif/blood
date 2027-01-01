@@ -48,7 +48,8 @@ bash android/build-apk.sh   # нужен node + python3; при первой с�
 
 Конвейер офлайн-совместимый: `android/bundle.mjs` склеивает ES-модули в один
 скрипт (иначе WebView блокирует модули с `file://`), apktool собирает APK из
-`android/app-src` (манифест + smali-активность WebView + assets), apksigner
+`android/app-src` (манифест + smali-активность WebView + assets), `zipalign.py`
+выравнивает записи (dex/resources без сжатия, граница 4 байта), apksigner
 подписывает ключом из `android/build/blood.keystore` (создаётся автоматически).
 **Храните этот keystore**: обновления с другим ключом придётся ставить после
 удаления старой версии. Подпись самоподписанная — для личного телефона ок,

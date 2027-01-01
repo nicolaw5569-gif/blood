@@ -170,7 +170,7 @@ export class Engine {
       if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       this._keys.add(e.code);
       if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Space'].includes(e.code)) {
-        this.onAction?.(e.code);
+        if (this.onAction) this.onAction(e.code);
         if (e.code === 'Space') e.preventDefault();
       }
     });
@@ -218,7 +218,7 @@ export class Engine {
     this.renderer.clear(this.background);
     let triangles = 0;
     for (const obj of this.objects) {
-      obj.update?.(obj, this.time, dt);
+      if (obj.update) obj.update(obj, this.time, dt);
       if (obj.visible === false) continue;
       // getMatrix позволяет собирать иерархические модели (персонажи) без compose
       const model = obj.getMatrix ? obj.getMatrix(obj) : matCompose(obj.position, obj.rotation, obj.scale);
@@ -248,7 +248,7 @@ export class Engine {
         this.time += rawDt * this.speed;
         const triangles = this.frame(rawDt * this.speed);
         this._fps = this._fps * 0.9 + (1 / Math.max(rawDt, 1e-4)) * 0.1;
-        this.onStats?.(Math.round(this._fps), triangles, this.objects.filter((o) => o.visible !== false).length);
+        if (this.onStats) this.onStats(Math.round(this._fps), triangles, this.objects.filter((o) => o.visible !== false).length);
       }
       this._raf = requestAnimationFrame(loop);
     };

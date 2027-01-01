@@ -39,7 +39,11 @@ node --check "$ROOT/android/app-src/assets/app.js"
 # 4) APK без подписи: манифест -> binary XML (aapt2 внутри apktool), smali -> dex, + assets
 "$JAVA" -jar "$JARS/apktool.jar" b "$ROOT/android/app-src" -o "$BUILD/unsigned.apk"
 
-# 5) Ключ подписи (создаётся один раз; храните android/build/blood.keystore,
+# 5) Выравнивание zip (граница 4 байта, dex/resources.arsc без сжатия) — как у aapt2;
+#    без этого шага часть устройств отказывается запускать APK, собранный apktool
+python3 "$ROOT/android/zipalign.py" "$BUILD/unsigned.apk" "$BUILD/aligned.apk"
+
+# 6) Ключ подписи (создаётся один раз; храните android/build/blood.keystore,
 #    чтобы обновления ставились поверх без удаления приложения)
 if [ ! -f "$KS" ]; then
   "$KEYTOOL" -genkeypair -alias blood -keyalg RSA -keysize 2048 -sigalg SHA256withRSA \
@@ -47,10 +51,10 @@ if [ ! -f "$KS" ]; then
     -dname "CN=BLOOD 3D, OU=BLOOD, O=BLOOD" -storepass "$KEY_PASS" -keypass "$KEY_PASS"
 fi
 
-# 6) Подпись v1+v2 и проверка
+# 7) Подпись v1+v2 и проверка
 "$JAVA" -jar "$JARS/apksigner.jar" sign \
   --ks "$KS" --ks-pass "pass:$KEY_PASS" --key-pass "pass:$KEY_PASS" \
-  --out "$BUILD/blood-3d-signed.apk" "$BUILD/unsigned.apk"
+  --out "$BUILD/blood-3d-signed.apk" "$BUILD/aligned.apk"
 "$JAVA" -jar "$JARS/apksigner.jar" verify --verbose --print-certs "$BUILD/blood-3d-signed.apk"
 
 cp "$BUILD/blood-3d-signed.apk" "$ROOT/blood-3d.apk"

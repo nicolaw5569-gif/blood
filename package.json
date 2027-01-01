@@ -1,6 +1,6 @@
 {
   "name": "blood",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "BLOOD — собственный 3D-движок на чистом WebGL без внешних библиотек",
   "type": "module",
   "scripts": {

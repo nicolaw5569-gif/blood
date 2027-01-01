@@ -310,8 +310,8 @@ export class Renderer {
     }
 
     gl.uniform3fv(uni.uFogColor, options.fogColor || [0.05, 0.07, 0.13]);
-    gl.uniform1f(uni.uFogNear, options.fogNear ?? 25);
-    gl.uniform1f(uni.uFogFar, options.fogFar ?? 90);
+    gl.uniform1f(uni.uFogNear, options.fogNear !== undefined ? options.fogNear : 25);
+    gl.uniform1f(uni.uFogFar, options.fogFar !== undefined ? options.fogFar : 90);
 
     gl.drawElements(gl.TRIANGLES, handle.indexCount, gl.UNSIGNED_SHORT, 0);
 
